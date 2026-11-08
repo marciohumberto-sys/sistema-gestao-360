@@ -42,6 +42,7 @@ const LaboratorioMapas = () => {
     const [selectedLoteId, setSelectedLoteId] = useState(null);
     const [pendingAutoPrintBatchId, setPendingAutoPrintBatchId] = useState(null);
     const [patientNotesMap, setPatientNotesMap] = useState({});
+    const [patientNamesById, setPatientNamesById] = useState({});
     
     const [loadingList, setLoadingList] = useState(false);
     const [loadingGen, setLoadingGen] = useState(false);
@@ -122,19 +123,36 @@ const LaboratorioMapas = () => {
                     return;
                 }
 
-                const { byCode } = await laboratorioMapasService.buscarObservacoesDoLote(
-                    currentTenantId,
-                    selectedLoteId,
-                    snap,
-                    lote.reference_date
-                );
+                const patientIds = [...new Set(snap.patients.map(p => p?.patient_id).filter(Boolean))];
+                const [{ byCode }, namesById] = await Promise.all([
+                    laboratorioMapasService.buscarObservacoesDoLote(
+                        currentTenantId,
+                        selectedLoteId,
+                        snap,
+                        lote.reference_date
+                    ),
+                    laboratorioMapasService.buscarNomesPacientesPorIds(currentTenantId, patientIds)
+                ]);
                 setPatientNotesMap(byCode || {});
+                if (namesById && Object.keys(namesById).length > 0) {
+                    setPatientNamesById(prev => ({ ...prev, ...namesById }));
+                }
             } catch (error) {
                 console.error("[Mapas] Erro ao buscar observações dos atendimentos do lote:", error);
             }
         };
         fetchNotes();
     }, [selectedLoteId, lotes, currentTenantId]);
+
+    const getPatientName = (pat, customNamesMap = null) => {
+        const pId = pat?.patient_id;
+        const namesMap = customNamesMap || patientNamesById;
+        const resolved = pId && namesMap ? namesMap[pId] : null;
+        if (typeof resolved === 'string' && resolved.trim() !== '') {
+            return resolved.trim();
+        }
+        return pat?.name || '';
+    };
 
     const getPatientObservation = (pat) => {
         const lookupCode = pat?.code ? String(pat.code).trim() : '';
@@ -220,7 +238,7 @@ const LaboratorioMapas = () => {
             }
         }
     };
-    const buildConsolidatedBatch = (allBatchIds, dateRef, sectorId, startCodeStr, endCodeStr, lotesData) => {
+    const buildConsolidatedBatch = (allBatchIds, dateRef, sectorId, startCodeStr, endCodeStr, lotesData, customNamesMap = null) => {
         const startCode = startCodeStr ? BigInt(startCodeStr) : null;
         const endCode = endCodeStr ? BigInt(endCodeStr) : null;
         
@@ -249,12 +267,16 @@ const LaboratorioMapas = () => {
 
                 batchContributed = true;
                 
+                const resolvedName = getPatientName(pat, customNamesMap);
                 const pKey = pat.patient_id || `${currentTenantId}_${pat.code}`;
                 if (!consolidatedPatients.has(pKey)) {
-                    consolidatedPatients.set(pKey, { ...pat, exams: new globalThis.Map() });
+                    consolidatedPatients.set(pKey, { ...pat, name: resolvedName, exams: new globalThis.Map() });
                 }
                 
                 const consPat = consolidatedPatients.get(pKey);
+                if (resolvedName) {
+                    consPat.name = resolvedName;
+                }
                 if (!consPat.observations && pat.observations) {
                     consPat.observations = pat.observations;
                 }
@@ -421,12 +443,27 @@ const LaboratorioMapas = () => {
 
                 setLotes(dataLotes);
 
-                const vLote = buildConsolidatedBatch(allIds, filters.data, filters.setor, filters.codigoInicial, filters.codigoFinal, dataLotes || []);
+                const consolidatedPatientIds = [];
+                for (const id of allIds) {
+                    const bObj = (dataLotes || []).find(l => l.id === id);
+                    if (!bObj?.document_snapshot) continue;
+                    const sObj = typeof bObj.document_snapshot === 'string' ? JSON.parse(bObj.document_snapshot) : bObj.document_snapshot;
+                    for (const p of (sObj?.patients || [])) {
+                        if (p?.patient_id) consolidatedPatientIds.push(p.patient_id);
+                    }
+                }
+                const namesById = await laboratorioMapasService.buscarNomesPacientesPorIds(currentTenantId, consolidatedPatientIds);
+                const mergedNamesMap = { ...patientNamesById, ...(namesById || {}) };
+                if (namesById && Object.keys(namesById).length > 0) {
+                    setPatientNamesById(prev => ({ ...prev, ...namesById }));
+                }
+
+                const vLote = buildConsolidatedBatch(allIds, filters.data, filters.setor, filters.codigoInicial, filters.codigoFinal, dataLotes || [], mergedNamesMap);
                 
                 if (vLote) {
                     showToast('Mapa existente localizado e preparado para impressão.', 'success');
                     // Chama impressão direta enviando o lote virtual (só memória)
-                    handleImprimirDocumento(vLote);
+                    handleImprimirDocumento(vLote, mergedNamesMap);
                 } else {
                     showToast('Não foi possível montar a impressão dos lotes encontrados com o recorte solicitado. (Possível divergência de filtros).', 'warning');
                 }
@@ -503,7 +540,7 @@ const LaboratorioMapas = () => {
         return Array.from(examMap.values());
     };
 
-    const handleImprimirDocumento = (lote) => {
+    const handleImprimirDocumento = (lote, customNamesMap = null) => {
         if (!lote) return;
         if (lote.status === 'CANCELED') {
             return showToast('Não é possível imprimir um lote cancelado.', 'warning');
@@ -741,6 +778,7 @@ const LaboratorioMapas = () => {
             const deduplicatedExams = deduplicateExamsForPrint(examesVisiveis);
             
             const resolvedObs = getPatientObservation(pat);
+            const resolvedName = getPatientName(pat, customNamesMap);
 
             if (isUrinalise) {
                 const obsText = resolvedObs;
@@ -812,7 +850,7 @@ const LaboratorioMapas = () => {
                             <div class="u-header-main">
                                 <div class="u-patient-identification">
                                     <span class="u-code">CÓD. ${escapeHtml(pat.code)}</span>
-                                    <span class="u-name">${escapeHtml(pat.name)}</span>
+                                    <span class="u-name">${escapeHtml(resolvedName)}</span>
                                 </div>
                                 <div class="u-patient-demographics">
                                     <span class="u-age">${escapeHtml(pat.age_at_generation)}</span>
@@ -883,7 +921,7 @@ const LaboratorioMapas = () => {
                     <div class="patient-block">
                         <div class="patient-header">
                             <div style="word-break: break-word; color: #1e293b; width: 100%;">
-                                <span style="font-weight: 800;">CÓD. ${escapeHtml(pat.code)}</span> — <span>${escapeHtml(pat.name)}</span>
+                                <span style="font-weight: 800;">CÓD. ${escapeHtml(pat.code)}</span> — <span>${escapeHtml(resolvedName)}</span>
                             </div>
                             <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center; color: #475569; width: 100%;">
                                 <span>${escapeHtml(pat.age_at_generation)}</span>
@@ -1467,6 +1505,7 @@ const LaboratorioMapas = () => {
 
                                     return previewSnap.patients.map((pat, idx) => {
                                         const resolvedObs = getPatientObservation(pat);
+                                        const resolvedName = getPatientName(pat);
                                         
                                         const examesVisiveis = isHematologia
                                             ? (pat.exams || []).filter(exam => String(exam.code || '').trim().toUpperCase() !== 'HEMO')
@@ -1484,7 +1523,7 @@ const LaboratorioMapas = () => {
                                                         <div className="u-header-main">
                                                             <div className="u-patient-identification">
                                                                 <span className="u-code">CÓD. {pat.code}</span>
-                                                                <span className="u-name">{pat.name}</span>
+                                                                <span className="u-name">{resolvedName}</span>
                                                             </div>
                                                             <div className="u-patient-demographics">
                                                                 <span className="u-age">{pat.age_at_generation}</span>
@@ -1575,7 +1614,7 @@ const LaboratorioMapas = () => {
                                             <div key={idx} className="lab-patient-block">
                                                 <div className="lab-patient-header" style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
                                                     <div style={{ wordBreak: 'break-word', color: '#1e293b' }}>
-                                                        <span style={{ fontWeight: 700 }}>CÓD. {pat.code}</span> — <span>{pat.name}</span>
+                                                        <span style={{ fontWeight: 700 }}>CÓD. {pat.code}</span> — <span>{resolvedName}</span>
                                                     </div>
                                                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', fontSize: '0.8rem', color: '#475569' }}>
                                                         <span>{pat.age_at_generation}</span>

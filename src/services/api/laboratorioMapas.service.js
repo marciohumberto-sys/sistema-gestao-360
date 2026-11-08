@@ -201,6 +201,35 @@ class LaboratorioMapasService {
         }
     }
 
+    // Busca os nomes atuais (full_name) em lab_patients em lote pelos patient_ids do snapshot
+    async buscarNomesPacientesPorIds(tenantId, patientIds = []) {
+        try {
+            if (!tenantId || !Array.isArray(patientIds)) return {};
+            const uniqueIds = [...new Set(patientIds.filter(Boolean))];
+            if (uniqueIds.length === 0) return {};
+
+            const { data, error } = await supabase
+                .from('lab_patients')
+                .select('id, full_name')
+                .eq('tenant_id', tenantId)
+                .in('id', uniqueIds);
+
+            if (error || !data) return {};
+
+            const patientNamesById = {};
+            for (const row of data) {
+                const fullName = typeof row.full_name === 'string' ? row.full_name.trim() : '';
+                if (row.id && fullName) {
+                    patientNamesById[row.id] = fullName;
+                }
+            }
+            return patientNamesById;
+        } catch (error) {
+            console.error('[LaboratorioMapasService] Erro ao buscar nomes atuais dos pacientes:', error);
+            return {};
+        }
+    }
+
     async enriquecerSnapshotComObservacoes(tenantId, loteId, rawSnapshot, referenceDateFallback = null) {
         if (!rawSnapshot) return rawSnapshot;
         try {
@@ -210,12 +239,17 @@ class LaboratorioMapasService {
                 return rawSnapshot;
             }
 
-            const { byAttendanceId, byPatientId, byCode } = await this.buscarObservacoesDoLote(
-                tenantId,
-                loteId,
-                snap,
-                referenceDateFallback
-            );
+            const snapPatientIds = [...new Set(snap.patients.map(p => p?.patient_id).filter(Boolean))];
+
+            const [{ byAttendanceId, byPatientId, byCode }, patientNamesById] = await Promise.all([
+                this.buscarObservacoesDoLote(
+                    tenantId,
+                    loteId,
+                    snap,
+                    referenceDateFallback
+                ),
+                this.buscarNomesPacientesPorIds(tenantId, snapPatientIds)
+            ]);
 
             const enrichedPatients = snap.patients.map(pat => {
                 const lookupCode = pat?.code ? String(pat.code).trim() : '';
@@ -235,8 +269,13 @@ class LaboratorioMapasService {
                         break;
                     }
                 }
+                const resolvedName = (pat?.patient_id && patientNamesById[pat.patient_id])
+                    ? patientNamesById[pat.patient_id]
+                    : pat?.name;
+
                 return {
                     ...pat,
+                    name: resolvedName,
                     observations: resolvedObs || null
                 };
             });
