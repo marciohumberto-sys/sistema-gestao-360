@@ -29,6 +29,59 @@ import {
 } from '../../utils/uriHelpers';
 
 
+// Equipamento preferencial padrão para novos resultados ainda não digitados
+const PREFERRED_ANALYZER = 'Wiener Lab CM 250';
+
+const isNewUntypedLabResult = (result) => {
+    const savedAnalyzer = result?.savedAnalyzer ?? result?.analyzer_name ?? null;
+    const hasSavedAnalyzer = savedAnalyzer !== null && String(savedAnalyzer).trim() !== '';
+    const hasTypedAt = result?.typed_at !== null && result?.typed_at !== undefined && String(result.typed_at).trim() !== '';
+    return !hasSavedAnalyzer && !hasTypedAt;
+};
+
+const resolveInitialAnalyzer = (result) => {
+    const savedAnalyzer = result?.savedAnalyzer ?? result?.analyzer_name ?? null;
+    if (savedAnalyzer !== null && String(savedAnalyzer).trim() !== '') {
+        return savedAnalyzer;
+    }
+
+    if (isNewUntypedLabResult(result)) {
+        const available = Array.isArray(result?.availableAnalyzers) ? result.availableAnalyzers : [];
+        const preferredMatch = available.find(
+            (analyzer) => String(analyzer || '').trim().toLowerCase() === PREFERRED_ANALYZER.toLowerCase()
+        );
+        if (preferredMatch) {
+            return preferredMatch;
+        }
+    }
+
+    return result?.defaultAnalyzer || null;
+};
+
+const resolveAnalyzerReferenceText = (param, analyzerName, analyzerReferences = [], examId = null) => {
+    if (!param) return '';
+    const pId = param.parameter_id || param.id;
+    const targetExamId = examId ?? param.exam_id ?? null;
+    const normalizedAnalyzer = String(analyzerName || '').trim().toLowerCase();
+    const refs = Array.isArray(analyzerReferences) ? analyzerReferences : [];
+
+    const override = refs.find((r) => {
+        const matchesParam = String(r.parameter_id) === String(pId);
+        const matchesAnalyzer = String(r.analyzer_name || '').trim().toLowerCase() === normalizedAnalyzer;
+        const matchesExam =
+            !targetExamId || !r.exam_id || String(r.exam_id) === String(targetExamId);
+        return matchesParam && matchesAnalyzer && matchesExam;
+    });
+
+    if (override && override.reference_text !== null && override.reference_text !== undefined) {
+        return override.reference_text;
+    }
+
+    return param.catalog_reference_text !== undefined && param.catalog_reference_text !== null
+        ? param.catalog_reference_text
+        : param.reference_text;
+};
+
 // Códigos dos parâmetros percentuais do Leucograma (HEMO)
 const HEMO_LEUCOGRAMA_PERCENTUAL_CODES = new Set([
     'MIELOCITOS', 'METAMIELOCITOS', 'BASTONETES', 'SEGMENTADOS',
@@ -564,7 +617,13 @@ const LaboratorioResultados = () => {
         inputRefs.current = [];
         
         // Equipamento inicial do resultado
-        const initialAnalyzer = result?.savedAnalyzer || result?.defaultAnalyzer || null;
+        const isNewUntyped = isNewUntypedLabResult(result);
+        const initialAnalyzer = resolveInitialAnalyzer(result);
+        const shouldApplyInitialAnalyzerReferences =
+            isNewUntyped &&
+            Boolean(initialAnalyzer) &&
+            String(initialAnalyzer).trim().toLowerCase() === PREFERRED_ANALYZER.toLowerCase();
+
         setSelectedAnalyzer(initialAnalyzer);
         setIsAnalyzerChanged(false);
 
@@ -592,7 +651,16 @@ const LaboratorioResultados = () => {
                         vNum = formatEritrogramaDecimal(vNum);
                     }
                 }
-                initialForm[v.parameter_id] = { ...v, value_numeric: vNum };
+
+                const resolvedRefText = shouldApplyInitialAnalyzerReferences
+                    ? resolveAnalyzerReferenceText(v, initialAnalyzer, result?.analyzerReferences, result?.exam_id)
+                    : v.reference_text;
+
+                initialForm[v.parameter_id] = {
+                    ...v,
+                    value_numeric: vNum,
+                    reference_text: resolvedRefText
+                };
             });
         }
         
@@ -633,22 +701,20 @@ const LaboratorioResultados = () => {
         setIsAnalyzerChanged(true);
 
         const examRefs = selectedResult?.analyzerReferences || [];
+        const targetExamId = selectedResult?.exam_id || null;
 
         setFormValues(prevForm => {
             const nextForm = { ...prevForm };
             Object.keys(nextForm).forEach(paramId => {
                 const currentParam = nextForm[paramId];
                 if (!currentParam) return;
-                const pId = currentParam.parameter_id || currentParam.id;
 
-                const override = examRefs.find(r => 
-                    String(r.parameter_id) === String(pId) && 
-                    String(r.analyzer_name || '').trim().toLowerCase() === String(newAnalyzer || '').trim().toLowerCase()
+                const newRefText = resolveAnalyzerReferenceText(
+                    currentParam,
+                    newAnalyzer,
+                    examRefs,
+                    targetExamId
                 );
-
-                const newRefText = (override && override.reference_text !== null && override.reference_text !== undefined)
-                    ? override.reference_text
-                    : (currentParam.catalog_reference_text || currentParam.reference_text);
 
                 nextForm[paramId] = {
                     ...currentParam,
