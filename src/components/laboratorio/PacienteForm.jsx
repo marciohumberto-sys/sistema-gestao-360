@@ -35,6 +35,49 @@ export const applyPhoneMask = (val) => {
 
 export const onlyNumbers = (val) => val ? val.replace(/\D/g, '') : null;
 
+export const isValidCpf = (cpf) => {
+    const digits = onlyNumbers(cpf) || '';
+    if (digits.length !== 11) return false;
+    if (/^(\d)\1{10}$/.test(digits)) return false;
+
+    let sum = 0;
+    for (let i = 0; i < 9; i++) {
+        sum += parseInt(digits[i], 10) * (10 - i);
+    }
+    let remainder = (sum * 10) % 11;
+    if (remainder === 10 || remainder === 11) remainder = 0;
+    if (remainder !== parseInt(digits[9], 10)) return false;
+
+    sum = 0;
+    for (let i = 0; i < 10; i++) {
+        sum += parseInt(digits[i], 10) * (11 - i);
+    }
+    remainder = (sum * 10) % 11;
+    if (remainder === 10 || remainder === 11) remainder = 0;
+    return remainder === parseInt(digits[10], 10);
+};
+
+export const isValidMobilePhone = (phone) => {
+    const digits = onlyNumbers(phone) || '';
+    if (digits.length !== 11) return false;
+    if (!/^[1-9]{2}9\d{8}$/.test(digits)) return false;
+    if (/^(\d)\1+$/.test(digits) || /^(\d)\1{8}$/.test(digits.slice(2))) return false;
+    return true;
+};
+
+export const isValidLandlineOrContactPhone = (phone) => {
+    const digits = onlyNumbers(phone) || '';
+    if (digits.length === 10) {
+        if (!/^[1-9]{2}[2-9]\d{7}$/.test(digits)) return false;
+        if (/^(\d)\1+$/.test(digits) || /^(\d)\1{7}$/.test(digits.slice(2))) return false;
+        return true;
+    }
+    if (digits.length === 11) {
+        return isValidMobilePhone(digits);
+    }
+    return false;
+};
+
 export const initialFormData = {
     code: '', full_name: '', birth_date: '', sex: '', cpf: '', rg: '', cns: '',
     phone: '', mobile: '', mother_name: '', father_name: '',
@@ -42,7 +85,13 @@ export const initialFormData = {
     notes: '', is_active: true
 };
 
-export const validatePacienteForm = (formData, setFormErrors) => {
+export const validatePacienteForm = (formData, setFormErrors, options = {}) => {
+    const {
+        requireCpfAndPhone = false,
+        cpfUnavailable = false,
+        phoneUnavailable = false
+    } = options || {};
+
     const errs = {};
     if (!formData.full_name?.trim()) errs.full_name = 'Informe o nome completo.';
     if (!formData.birth_date) {
@@ -54,11 +103,37 @@ export const validatePacienteForm = (formData, setFormErrors) => {
     }
     if (!formData.sex) errs.sex = 'Informe o sexo.';
     
-    const plainCpf = onlyNumbers(formData.cpf);
-    if (plainCpf && plainCpf.length !== 11) errs.cpf = 'Informe um CPF válido.';
+    const plainCpf = onlyNumbers(formData.cpf) || '';
+    if (requireCpfAndPhone && !cpfUnavailable) {
+        if (!plainCpf) {
+            errs.cpf = 'Informe o CPF ou marque "CPF não disponível".';
+        } else if (!isValidCpf(plainCpf)) {
+            errs.cpf = 'Informe um CPF válido.';
+        }
+    } else if (plainCpf) {
+        if (requireCpfAndPhone ? !isValidCpf(plainCpf) : plainCpf.length !== 11) {
+            errs.cpf = 'Informe um CPF válido.';
+        }
+    }
     
     const plainCns = onlyNumbers(formData.cns);
     if (plainCns && plainCns.length !== 15) errs.cns = 'Informe um CNS válido com 15 dígitos.';
+
+    if (requireCpfAndPhone && !phoneUnavailable) {
+        const plainMobile = onlyNumbers(formData.mobile) || '';
+        const plainPhone = onlyNumbers(formData.phone) || '';
+
+        if (!plainMobile && !plainPhone) {
+            errs.mobile = 'Informe pelo menos um contato telefônico ou marque "Contato telefônico não disponível".';
+        } else {
+            if (plainMobile && !isValidMobilePhone(plainMobile)) {
+                errs.mobile = 'Informe um celular válido com DDD (11 dígitos).';
+            }
+            if (plainPhone && !isValidLandlineOrContactPhone(plainPhone)) {
+                errs.phone = 'Informe um telefone válido com DDD.';
+            }
+        }
+    }
 
     if (setFormErrors) setFormErrors(errs);
     
@@ -192,7 +267,19 @@ const calculateAge = (birthDateStr) => {
     return `${months} meses`;
 };
 
-const PacienteForm = ({ formData, formErrors, onChange, isSaving, readOnly = false, patientRefs = {} }) => {
+const PacienteForm = ({
+    formData,
+    formErrors,
+    onChange,
+    isSaving,
+    readOnly = false,
+    patientRefs = {},
+    requireCpfAndPhone = false,
+    cpfUnavailable = false,
+    onToggleCpfUnavailable,
+    phoneUnavailable = false,
+    onTogglePhoneUnavailable
+}) => {
     const [predictedCode, setPredictedCode] = React.useState('');
     const [activeTab, setActiveTab] = React.useState(null);
 
@@ -208,13 +295,33 @@ const PacienteForm = ({ formData, formErrors, onChange, isSaving, readOnly = fal
         return () => { isMounted = false; };
     }, [formData?.code]);
 
-    // Auto-expand tabs with errors
+    // Auto-expand tabs with errors and focus first invalid field
     React.useEffect(() => {
         if (formErrors && Object.keys(formErrors).length > 0) {
-            if (formErrors.cpf || formErrors.rg || formErrors.cns) setActiveTab('documentos');
-            else if (formErrors.mobile || formErrors.phone || formErrors.zip_code || formErrors.street || formErrors.number || formErrors.complement || formErrors.district || formErrors.city || formErrors.state) setActiveTab('contatoEndereco');
-            else if (formErrors.mother_name || formErrors.father_name) setActiveTab('filiacao');
-            else if (formErrors.notes || formErrors.is_active) setActiveTab('observacoes');
+            const firstErrorKey = Object.keys(formErrors).find(key => Boolean(formErrors[key]));
+            if (!firstErrorKey) return;
+
+            if (formErrors.cpf || formErrors.rg || formErrors.cns) {
+                setActiveTab('documentos');
+            } else if (formErrors.mobile || formErrors.phone || formErrors.zip_code || formErrors.street || formErrors.number || formErrors.complement || formErrors.district || formErrors.city || formErrors.state) {
+                setActiveTab('contatoEndereco');
+            } else if (formErrors.mother_name || formErrors.father_name) {
+                setActiveTab('filiacao');
+            } else if (formErrors.notes || formErrors.is_active) {
+                setActiveTab('observacoes');
+            }
+
+            const timer = setTimeout(() => {
+                const el = document.getElementsByName(firstErrorKey)[0];
+                if (el && !el.disabled) {
+                    el.focus();
+                    if (typeof el.scrollIntoView === 'function') {
+                        el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                    }
+                }
+            }, 60);
+
+            return () => clearTimeout(timer);
         }
     }, [formErrors]);
 
@@ -378,9 +485,37 @@ const PacienteForm = ({ formData, formErrors, onChange, isSaving, readOnly = fal
                     {activeTab === 'documentos' && (
                         <div className="lab-pac-form-grid" style={{ gap: '1rem' }}>
                             <div className="lab-pac-form-group">
-                                <label className="lab-pac-form-label">CPF</label>
-                                <input ref={patientRefs.cpfRef} type="text" name="cpf" className="lab-pac-form-input" placeholder="000.000.000-00" value={formData.cpf} onChange={onChange} disabled={isSaving} readOnly={readOnly} tabIndex={readOnly ? -1 : 0} style={readOnly ? readOnlyStyle : {}} />
+                                <label className="lab-pac-form-label">{requireCpfAndPhone ? 'CPF *' : 'CPF'}</label>
+                                <input
+                                    ref={patientRefs.cpfRef}
+                                    type="text"
+                                    name="cpf"
+                                    className="lab-pac-form-input"
+                                    placeholder="000.000.000-00"
+                                    value={formData.cpf}
+                                    onChange={onChange}
+                                    disabled={isSaving || (requireCpfAndPhone && cpfUnavailable)}
+                                    readOnly={readOnly}
+                                    tabIndex={readOnly ? -1 : 0}
+                                    style={
+                                        readOnly
+                                            ? readOnlyStyle
+                                            : (requireCpfAndPhone && cpfUnavailable ? { backgroundColor: '#f1f5f9', color: '#94a3b8', cursor: 'not-allowed' } : {})
+                                    }
+                                />
                                 {formErrors?.cpf && <span className="lab-pac-form-error">{formErrors.cpf}</span>}
+                                {requireCpfAndPhone && !readOnly && (
+                                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', marginTop: '0.35rem', fontSize: '0.82rem', color: '#475569', cursor: isSaving ? 'not-allowed' : 'pointer', userSelect: 'none' }}>
+                                        <input
+                                            type="checkbox"
+                                            checked={Boolean(cpfUnavailable)}
+                                            onChange={(e) => onToggleCpfUnavailable && onToggleCpfUnavailable(e.target.checked)}
+                                            disabled={isSaving}
+                                            style={{ width: '15px', height: '15px', cursor: isSaving ? 'not-allowed' : 'pointer' }}
+                                        />
+                                        <span>CPF não disponível</span>
+                                    </label>
+                                )}
                             </div>
                             <div className="lab-pac-form-group">
                                 <label className="lab-pac-form-label">RG</label>
@@ -397,15 +532,66 @@ const PacienteForm = ({ formData, formErrors, onChange, isSaving, readOnly = fal
                     {/* CONTEÚDO CONTATO E ENDEREÇO */}
                     {activeTab === 'contatoEndereco' && (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-                            <div className="lab-pac-form-grid two-cols" style={{ gap: '1rem' }}>
-                                <div className="lab-pac-form-group">
-                                    <label className="lab-pac-form-label">Celular</label>
-                                    <input type="text" name="mobile" className="lab-pac-form-input" placeholder="(00) 00000-0000" value={formData.mobile} onChange={onChange} disabled={isSaving} readOnly={readOnly} tabIndex={readOnly ? -1 : 0} style={readOnly ? readOnlyStyle : {}} />
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                {requireCpfAndPhone && !readOnly && (
+                                    <span style={{ fontSize: '0.78rem', color: '#64748b', fontWeight: 500 }}>
+                                        <i>Informe pelo menos um contato telefônico*</i>
+                                    </span>
+                                )}
+                                <div className="lab-pac-form-grid two-cols" style={{ gap: '1rem' }}>
+                                    <div className="lab-pac-form-group">
+                                        <label className="lab-pac-form-label">Celular</label>
+                                        <input
+                                            type="text"
+                                            name="mobile"
+                                            className="lab-pac-form-input"
+                                            placeholder="(00) 00000-0000"
+                                            value={formData.mobile}
+                                            onChange={onChange}
+                                            disabled={isSaving || (requireCpfAndPhone && phoneUnavailable)}
+                                            readOnly={readOnly}
+                                            tabIndex={readOnly ? -1 : 0}
+                                            style={
+                                                readOnly
+                                                    ? readOnlyStyle
+                                                    : (requireCpfAndPhone && phoneUnavailable ? { backgroundColor: '#f1f5f9', color: '#94a3b8', cursor: 'not-allowed' } : {})
+                                            }
+                                        />
+                                        {formErrors?.mobile && <span className="lab-pac-form-error">{formErrors.mobile}</span>}
+                                    </div>
+                                    <div className="lab-pac-form-group">
+                                        <label className="lab-pac-form-label">Telefone</label>
+                                        <input
+                                            type="text"
+                                            name="phone"
+                                            className="lab-pac-form-input"
+                                            placeholder="(00) 0000-0000"
+                                            value={formData.phone}
+                                            onChange={onChange}
+                                            disabled={isSaving || (requireCpfAndPhone && phoneUnavailable)}
+                                            readOnly={readOnly}
+                                            tabIndex={readOnly ? -1 : 0}
+                                            style={
+                                                readOnly
+                                                    ? readOnlyStyle
+                                                    : (requireCpfAndPhone && phoneUnavailable ? { backgroundColor: '#f1f5f9', color: '#94a3b8', cursor: 'not-allowed' } : {})
+                                            }
+                                        />
+                                        {formErrors?.phone && <span className="lab-pac-form-error">{formErrors.phone}</span>}
+                                    </div>
                                 </div>
-                                <div className="lab-pac-form-group">
-                                    <label className="lab-pac-form-label">Telefone</label>
-                                    <input type="text" name="phone" className="lab-pac-form-input" placeholder="(00) 0000-0000" value={formData.phone} onChange={onChange} disabled={isSaving} readOnly={readOnly} tabIndex={readOnly ? -1 : 0} style={readOnly ? readOnlyStyle : {}} />
-                                </div>
+                                {requireCpfAndPhone && !readOnly && (
+                                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', marginTop: '0.15rem', fontSize: '0.82rem', color: '#475569', cursor: isSaving ? 'not-allowed' : 'pointer', userSelect: 'none' }}>
+                                        <input
+                                            type="checkbox"
+                                            checked={Boolean(phoneUnavailable)}
+                                            onChange={(e) => onTogglePhoneUnavailable && onTogglePhoneUnavailable(e.target.checked)}
+                                            disabled={isSaving}
+                                            style={{ width: '15px', height: '15px', cursor: isSaving ? 'not-allowed' : 'pointer' }}
+                                        />
+                                        <span>Contato telefônico não disponível</span>
+                                    </label>
+                                )}
                             </div>
                             
                             <div style={{ borderTop: '1px dashed #cbd5e1', paddingTop: '1.25rem' }}>

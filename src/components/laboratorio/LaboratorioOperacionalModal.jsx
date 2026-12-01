@@ -124,6 +124,9 @@ const LaboratorioOperacionalModal = ({ isOpen, onClose, initialPatient = null, o
     const [isPatientExpanded, setIsPatientExpanded] = useState(!initialPatient);
     const [internalPatientId, setInternalPatientId] = useState(initialPatient?.id || null);
     const [isEditingPatientCadastro, setIsEditingPatientCadastro] = useState(false);
+    const [cpfUnavailable, setCpfUnavailable] = useState(false);
+    const [phoneUnavailable, setPhoneUnavailable] = useState(false);
+    const isNewPatientCreation = mode === 'create' && !internalPatientId;
     
     // --- ESTADOS DO ATENDIMENTO ---
     const [attendanceData, setAttendanceData] = useState({
@@ -207,6 +210,8 @@ const LaboratorioOperacionalModal = ({ isOpen, onClose, initialPatient = null, o
             setIsPatientExpanded(!initialPatient);
             setIsEditingPatientCadastro(false);
             setInternalPatientId(initialPatient?.id || null);
+            setCpfUnavailable(false);
+            setPhoneUnavailable(false);
             setExamesSolicitados([]);
             isSuccessRef.current = false;
             autoFocusRunRef.current = false;
@@ -296,6 +301,22 @@ const LaboratorioOperacionalModal = ({ isOpen, onClose, initialPatient = null, o
     };
 
     const handlePatientChangeWrapper = (e) => handlePacienteChange(e, setPatientData, patientFormErrors, setPatientFormErrors);
+
+    const handleToggleCpfUnavailable = (checked) => {
+        setCpfUnavailable(checked);
+        if (checked) {
+            setPatientData(prev => ({ ...prev, cpf: '' }));
+        }
+        setPatientFormErrors(prev => ({ ...prev, cpf: null }));
+    };
+
+    const handleTogglePhoneUnavailable = (checked) => {
+        setPhoneUnavailable(checked);
+        if (checked) {
+            setPatientData(prev => ({ ...prev, mobile: '', phone: '' }));
+        }
+        setPatientFormErrors(prev => ({ ...prev, mobile: null, phone: null }));
+    };
 
     const hasPatientChanges = () => JSON.stringify(patientData) !== JSON.stringify(originalPatientData);
     
@@ -465,7 +486,11 @@ const LaboratorioOperacionalModal = ({ isOpen, onClose, initialPatient = null, o
         if (!canWriteLaboratorio(role)) return;
         setFeedback(null);
         
-        if (!validatePacienteForm(patientData, setPatientFormErrors)) {
+        if (!validatePacienteForm(patientData, setPatientFormErrors, {
+            requireCpfAndPhone: isNewPatientCreation,
+            cpfUnavailable,
+            phoneUnavailable
+        })) {
             setFeedback({ type: 'error', text: 'Verifique os campos obrigatórios do paciente.' });
             setIsPatientExpanded(true);
             const section = document.getElementById('patient-section-top');
@@ -904,7 +929,7 @@ const LaboratorioOperacionalModal = ({ isOpen, onClose, initialPatient = null, o
 
         window.addEventListener('keydown', handleGlobalKeyDown);
         return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-    }, [isOpen, isSaving, confirmModal, isExamModalOpen, examSuggestions.length, patientData, attendanceData, examesSolicitados, internalPatientId, isEditingPatientCadastro, originalPatientData, isOriginDropdownOpen]);
+    }, [isOpen, isSaving, confirmModal, isExamModalOpen, examSuggestions.length, patientData, attendanceData, examesSolicitados, internalPatientId, isEditingPatientCadastro, originalPatientData, isOriginDropdownOpen, cpfUnavailable, phoneUnavailable]);
 
     const normalizedOriginSearch = normalizeString(originSearchText);
     const filteredGerais = ATTENDANCE_ORIGINS.filter(o => normalizeString(o.label).includes(normalizedOriginSearch));
@@ -994,6 +1019,11 @@ const LaboratorioOperacionalModal = ({ isOpen, onClose, initialPatient = null, o
                                             isSaving={isSaving}
                                             readOnly={(mode === 'edit' && !isEditingPatientCadastro) || role === 'VISUALIZADOR'}
                                             patientRefs={{ cpfRef, rgRef, cnsRef, btnDocumentosRef }}
+                                            requireCpfAndPhone={isNewPatientCreation}
+                                            cpfUnavailable={cpfUnavailable}
+                                            onToggleCpfUnavailable={handleToggleCpfUnavailable}
+                                            phoneUnavailable={phoneUnavailable}
+                                            onTogglePhoneUnavailable={handleTogglePhoneUnavailable}
                                         />
                                         
                                         {isEditingPatientCadastro && (
