@@ -31,6 +31,38 @@ import {
 
 // Equipamento preferencial padrão para novos resultados ainda não digitados
 const PREFERRED_ANALYZER = 'Wiener Lab CM 250';
+const LAST_ANALYZER_STORAGE_KEY_PREFIX = 'gpi:laboratorio:last-analyzer';
+
+const getLastAnalyzerStorageKey = (tenantId, userId) => {
+    if (!tenantId || !userId) return null;
+    return `${LAST_ANALYZER_STORAGE_KEY_PREFIX}:${String(tenantId).trim()}:${String(userId).trim()}`;
+};
+
+const getCachedAnalyzer = (tenantId, userId) => {
+    if (typeof window === 'undefined') return '';
+    const storageKey = getLastAnalyzerStorageKey(tenantId, userId);
+    if (!storageKey) return '';
+
+    try {
+        return String(window.localStorage.getItem(storageKey) || '').trim();
+    } catch (error) {
+        console.warn('Não foi possível recuperar o último equipamento utilizado:', error);
+        return '';
+    }
+};
+
+const saveCachedAnalyzer = (tenantId, userId, analyzerName) => {
+    if (typeof window === 'undefined') return;
+    const storageKey = getLastAnalyzerStorageKey(tenantId, userId);
+    const normalizedAnalyzer = String(analyzerName || '').trim();
+    if (!storageKey || !normalizedAnalyzer) return;
+
+    try {
+        window.localStorage.setItem(storageKey, normalizedAnalyzer);
+    } catch (error) {
+        console.warn('Não foi possível guardar o último equipamento utilizado:', error);
+    }
+};
 
 const isNewUntypedLabResult = (result) => {
     const savedAnalyzer = result?.savedAnalyzer ?? result?.analyzer_name ?? null;
@@ -39,7 +71,7 @@ const isNewUntypedLabResult = (result) => {
     return !hasSavedAnalyzer && !hasTypedAt;
 };
 
-const resolveInitialAnalyzer = (result) => {
+const resolveInitialAnalyzer = (result, { tenantId = null, userId = null } = {}) => {
     const savedAnalyzer = result?.savedAnalyzer ?? result?.analyzer_name ?? null;
     if (savedAnalyzer !== null && String(savedAnalyzer).trim() !== '') {
         return savedAnalyzer;
@@ -47,6 +79,16 @@ const resolveInitialAnalyzer = (result) => {
 
     if (isNewUntypedLabResult(result)) {
         const available = Array.isArray(result?.availableAnalyzers) ? result.availableAnalyzers : [];
+        const cachedAnalyzer = getCachedAnalyzer(tenantId, userId);
+        if (cachedAnalyzer) {
+            const cachedMatch = available.find(
+                (analyzer) => String(analyzer || '').trim().toLowerCase() === cachedAnalyzer.toLowerCase()
+            );
+            if (cachedMatch) {
+                return cachedMatch;
+            }
+        }
+
         const preferredMatch = available.find(
             (analyzer) => String(analyzer || '').trim().toLowerCase() === PREFERRED_ANALYZER.toLowerCase()
         );
@@ -272,7 +314,7 @@ const LaboratorioResultados = () => {
     const directPatientCodeRef = useRef(null);
 
     const location = useLocation();
-    const { tenantLink, isSuperAdmin } = useAuth();
+    const { authUser, tenantLink, isSuperAdmin } = useAuth();
     const currentUserRole = isSuperAdmin ? 'SUPERADMIN' : String(tenantLink?.role || tenantLink?.profile || '').trim().toUpperCase();
     const canReopenReleasedResult = [
         'SUPERADMIN', 'ADMIN', 'GESTOR', 'ADMINISTRADOR', 'RECEPCAO', 'TECNICO', 'BANCADA', 'OPERADOR'
@@ -618,11 +660,11 @@ const LaboratorioResultados = () => {
         
         // Equipamento inicial do resultado
         const isNewUntyped = isNewUntypedLabResult(result);
-        const initialAnalyzer = resolveInitialAnalyzer(result);
-        const shouldApplyInitialAnalyzerReferences =
-            isNewUntyped &&
-            Boolean(initialAnalyzer) &&
-            String(initialAnalyzer).trim().toLowerCase() === PREFERRED_ANALYZER.toLowerCase();
+        const initialAnalyzer = resolveInitialAnalyzer(result, {
+            tenantId: currentTenantId || result?.tenant_id,
+            userId: authUser?.id
+        });
+        const shouldApplyInitialAnalyzerReferences = isNewUntyped && Boolean(initialAnalyzer);
 
         setSelectedAnalyzer(initialAnalyzer);
         setIsAnalyzerChanged(false);
@@ -1310,6 +1352,12 @@ const LaboratorioResultados = () => {
                     isAnalyzerChanged
                 }
             );
+
+            const isLegacyWithoutChoice = !selectedResult?.savedAnalyzer && Boolean(selectedResult?.typed_at) && !isAnalyzerChanged;
+            const analyzerToRemember = !isLegacyWithoutChoice ? (selectedAnalyzer || selectedResult?.savedAnalyzer || null) : null;
+            if (analyzerToRemember) {
+                saveCachedAnalyzer(currentTenantId || selectedResult?.tenant_id, authUser?.id, analyzerToRemember);
+            }
             
             const protocolToReload = selectedAttendance?.protocol_number || currentAttendance?.protocol_number;
             const updatedData = await carregarDados(protocolToReload, selectedExamId);
