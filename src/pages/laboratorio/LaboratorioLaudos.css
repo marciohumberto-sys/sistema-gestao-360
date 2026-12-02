@@ -2387,3 +2387,139 @@
         display: none !important;
     }
 }
+
+/* ==========================================================================
+   CITOLOGIA ONCÓTICA CÉRVICO-VAGINAL (CIT) — LAUDO ISOLADO
+   ========================================================================== */
+.laudo-citologia-body {
+    width: 100%;
+    padding: 4px 2px 6px;
+    box-sizing: border-box;
+    color: #0f172a;
+}
+
+.laudo-citologia-header-block {
+    text-align: center;
+    padding: 6px 0 10px;
+    margin-bottom: 10px;
+    border-bottom: 1px solid #cbd5e1;
+}
+
+.laudo-citologia-title {
+    margin: 0 0 6px 0;
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    color: #0f172a;
+    text-align: center;
+    text-transform: uppercase;
+}
+
+.laudo-citologia-protocol-box {
+    display: inline-block;
+    padding: 3px 10px;
+    background: #f8fafc;
+    border: 1px solid #cbd5e1;
+    border-radius: 4px;
+    font-size: 11px;
+    color: #1e293b;
+}
+
+.laudo-citologia-protocol-label {
+    font-weight: 700;
+    color: #334155;
+}
+
+.laudo-citologia-protocol-value {
+    font-weight: 600;
+    color: #0f172a;
+}
+
+.laudo-citologia-continuation-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 5px 8px;
+    margin-bottom: 10px;
+    background: #f8fafc;
+    border-left: 3px solid #334155;
+    border-bottom: 1px solid #cbd5e1;
+    font-size: 10.5px;
+    color: #1e293b;
+    box-sizing: border-box;
+}
+
+.laudo-citologia-continuation-title {
+    font-weight: 700;
+    text-transform: uppercase;
+}
+
+.laudo-citologia-continuation-protocol {
+    font-weight: 500;
+    color: #334155;
+}
+
+.laudo-citologia-paragraph-block,
+.laudo-citologia-obs-block {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 0 2px;
+}
+
+.laudo-citologia-paragraph-block.is-field-start,
+.laudo-citologia-obs-block.is-field-start {
+    margin-top: 8px;
+}
+
+.laudo-citologia-paragraph-block.is-field-continuation,
+.laudo-citologia-obs-block.is-field-continuation {
+    margin-top: 2px;
+}
+
+.laudo-citologia-paragraph-block.is-field-end,
+.laudo-citologia-obs-block.is-field-end {
+    margin-bottom: 6px;
+}
+
+.laudo-citologia-obs-block.is-field-start {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px dashed #cbd5e1;
+}
+
+.laudo-citologia-field-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #0f172a;
+    margin-bottom: 2px;
+    line-height: 1.35;
+}
+
+.laudo-citologia-field-text {
+    font-size: 11px;
+    line-height: 1.5;
+    color: #1e293b;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    text-align: left;
+}
+
+.laudo-citologia-field-text.is-empty {
+    color: #64748b;
+}
+
+.laudo-citologia-technical-note {
+    margin-top: 14px;
+    padding-top: 8px;
+    border-top: 1px solid #cbd5e1;
+    font-size: 10px;
+    line-height: 1.45;
+    color: #334155;
+    font-style: italic;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}

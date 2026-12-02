@@ -27,6 +27,13 @@ import {
     expandUriFieldValue,
     normalizeUriFormValuesBeforeSave
 } from '../../utils/uriHelpers';
+import {
+    isCitologiaExam,
+    isCitologiaShortParam,
+    isCitologiaMultilineParam,
+    getCitologiaParamCode,
+    sortCitologiaParameters
+} from '../../utils/citologiaHelpers';
 
 
 // Equipamento preferencial padrão para novos resultados ainda não digitados
@@ -365,7 +372,8 @@ const LaboratorioResultados = () => {
     const selectedExamCode = String(selectedResult.exameCodigo || '').trim().toUpperCase();
     const isHemo = selectedExamCode === 'HEMO';
     const isUri = isUriExam(selectedExamCode);
-    const isCompactExam = Boolean(selectedResult.id) && !isHemo;
+    const isCitologia = isCitologiaExam(selectedExamCode);
+    const isCompactExam = Boolean(selectedResult.id) && !isHemo && !isCitologia;
     const statusSelectedResult = String(selectedResult.status || '').toUpperCase();
     const normalizedStatus = String(selectedResult.status || '').trim().toUpperCase();
     const isPendente = normalizedStatus === 'PENDENTE';
@@ -1182,6 +1190,7 @@ const LaboratorioResultados = () => {
             let hasInvalidPcr = false;
             const isPCRExam = String(selectedResult?.exameCodigo || '').trim().toUpperCase() === 'PCR';
             const isUri = isUriExam(selectedResult?.exameCodigo);
+            const isCitologiaSaving = isCitologiaExam(selectedResult?.exameCodigo);
 
             const normalizedFormValues = isUri
                 ? normalizeUriFormValuesBeforeSave(formValues, selectedResult?.structuredValues || [])
@@ -1189,7 +1198,7 @@ const LaboratorioResultados = () => {
 
             const valuesToSave = Object.values(normalizedFormValues).map(v => {
                 let vToSend = { ...v, _isPCRExam: isPCRExam };
-                if (vToSend.value_text) {
+                if (vToSend.value_text && !isCitologiaSaving) {
                     vToSend.value_text = expandRcText(vToSend.value_text);
                 }
                 if (isPCRExam) {
@@ -2219,7 +2228,7 @@ const LaboratorioResultados = () => {
                 <div className="lab-res-main">
                     {/* Painel de Digitação */}
                     {selectedResult.id && (
-                        <div className={`lab-card lab-typing-card ${isCompactExam ? 'resultados-exame--compacto' : ''} ${isUri ? 'resultados-exame--uri' : ''}`} style={{ maxHeight: 'calc(100vh - 120px)', overflowY: 'auto' }}>
+                        <div className={`lab-card lab-typing-card ${isCompactExam ? 'resultados-exame--compacto' : ''} ${isUri ? 'resultados-exame--uri' : ''} ${isCitologia ? 'resultados-exame--citologia' : ''}`} style={{ maxHeight: 'calc(100vh - 120px)', overflowY: 'auto' }}>
                             <div className="lab-typing-header">
                                 <div className="lab-typing-title">
                                     <h2>{selectedResult.exameCodigo} — {selectedResult.exameNome}</h2>
@@ -2316,7 +2325,85 @@ const LaboratorioResultados = () => {
                                     const isHemo = String(selectedResult?.exameCodigo || '').toUpperCase() === 'HEMO';
                                     const isBil = String(selectedResult?.exameCodigo || '').toUpperCase() === 'BIL';
                                     const isUri = isUriExam(selectedResult?.exameCodigo);
+                                    const isCitologiaRender = isCitologiaExam(selectedResult?.exameCodigo);
                                     const obsCodes = new Set(['OBSERVACOES_ERITROGRAMA', 'OBS_ERITROGRAMA', 'SERIE_ERITROCITARIA', 'S_ERITROCITARIA', 'SERIE_LEUCOCITARIA', 'S_LEUCOCITARIA', 'SERIE_PLAQUETARIA', 'S_PLAQUETARIA']);
+
+                                    if (isCitologiaRender) {
+                                        const orderedCitParams = sortCitologiaParameters(selectedResult.structuredValues || []);
+                                        const shortCitParams = orderedCitParams.filter(p => isCitologiaShortParam(getCitologiaParamCode(p)));
+                                        const multilineCitParams = orderedCitParams.filter(p => isCitologiaMultilineParam(getCitologiaParamCode(p)) || !isCitologiaShortParam(getCitologiaParamCode(p)));
+
+                                        return (
+                                            <div className="resultados-citologia-wrapper">
+                                                {shortCitParams.length > 0 && (
+                                                    <div className="resultados-citologia-section">
+                                                        <div className="lab-section-header resultados-citologia-section-header">
+                                                            IDENTIFICAÇÃO E AMOSTRA
+                                                        </div>
+                                                        <div className="resultados-citologia-short-grid">
+                                                            {shortCitParams.map((param, idx) => {
+                                                                const formState = formValues[param.id] || {};
+                                                                const isMissing = missingFields.includes(param.id);
+                                                                const paramCode = getCitologiaParamCode(param);
+
+                                                                return (
+                                                                    <div key={param.id} className="resultados-citologia-field">
+                                                                        <label className={`resultados-citologia-label${isMissing ? ' is-missing' : ''}`}>
+                                                                            {param.name || param.parameter_name || 'Parâmetro'}
+                                                                        </label>
+                                                                        <input
+                                                                            ref={(el) => inputRefs.current[idx] = el}
+                                                                            type="text"
+                                                                            className={`lab-input-field resultados-citologia-input${isMissing ? ' is-missing' : ''}`}
+                                                                            placeholder={paramCode === 'PROTOCOLO_CITOLOGIA' ? 'Informe o protocolo interno...' : 'Digite...'}
+                                                                            value={formState.value_text || ''}
+                                                                            onChange={(e) => handleValueChange(param.id, 'value_text', e.target.value)}
+                                                                            onKeyDown={(e) => handleResultKeyDown(e, idx)}
+                                                                            disabled={isReadOnly || saving}
+                                                                        />
+                                                                    </div>
+                                                                );
+                                                            })}
+                                                        </div>
+                                                    </div>
+                                                )}
+
+                                                {multilineCitParams.length > 0 && (
+                                                    <div className="resultados-citologia-section">
+                                                        <div className="lab-section-header resultados-citologia-section-header">
+                                                            DESCRIÇÃO CITOPATOLÓGICA
+                                                        </div>
+                                                        <div className="resultados-citologia-descriptive-list">
+                                                            {multilineCitParams.map((param, idx) => {
+                                                                const refIndex = shortCitParams.length + idx;
+                                                                const formState = formValues[param.id] || {};
+                                                                const isMissing = missingFields.includes(param.id);
+                                                                const paramCode = getCitologiaParamCode(param);
+                                                                const initialRows = paramCode === 'INTERPRETACAO_RESULTADO' ? 3 : 2;
+
+                                                                return (
+                                                                    <div key={param.id} className="resultados-citologia-field">
+                                                                        <label className={`resultados-citologia-label${isMissing ? ' is-missing' : ''}`}>
+                                                                            {param.name || param.parameter_name || 'Parâmetro'}
+                                                                        </label>
+                                                                        <textarea
+                                                                            ref={(el) => inputRefs.current[refIndex] = el}
+                                                                            rows={initialRows}
+                                                                            className={`lab-input-field resultados-citologia-textarea${initialRows === 3 ? ' is-interpretation' : ''}${isMissing ? ' is-missing' : ''}`}
+                                                                            placeholder="Digite a descrição..."
+                                                                            value={formState.value_text || ''}
+                                                                            onChange={(e) => handleValueChange(param.id, 'value_text', e.target.value)}
+                                                                            disabled={isReadOnly || saving}
+                                                                        />
+                                                                    </div>
+                                                                );
+                                                            })}
+                                                        </div>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        );
+                                    }
 
                                     return (selectedResult.structuredValues || []).map((param, index) => {
                                         const formState = formValues[param.id] || {};

@@ -12,6 +12,11 @@ import './LaboratorioConferencia.css';
 import './LaboratorioLaudos.css';
 import { laboratorioLaudosService } from '../../services/api/laboratorioLaudos.service';
 import { ATTENDANCE_ORIGINS, formatAttendanceOrigin, parseHemoNumber, formatHemoResultValue, formatHemoReferenceText, resolveHemoReference, expandHemogramaMorphologyAbbreviations, formatDateTimeRecife, formatDateOnlyBR, formatTimeOnly, normalizeString, POSTOS_UNIDADES_ORDENADOS, TODAS_ORIGENS } from '../../utils/laboratorioHelpers';
+import {
+    isCitologiaExam,
+    buildCitologiaReportData,
+    paginateCitologiaBlockHeights
+} from '../../utils/citologiaHelpers';
 import { useAuth } from '../../context/AuthContext';
 import { canWriteLaboratorio } from '../../utils/laboratorioAcl';
 
@@ -881,6 +886,181 @@ const LaudoPAR = ({ selectedExam, examDetails, formatDateTimeH, patientCode, for
                             <div style={{ fontSize: '11px', color: '#0f172a', padding: '2px 4px', whiteSpace: 'pre-wrap' }}>{obsVal}</div>
                         </div>
                     )}
+                </div>
+            </div>
+
+            <div className="hemo-report-bottom">
+                <div className="hemo-signature-area">
+                    {selectedExam?.responsible_name ? (
+                        <>
+                            {signatureSignedUrl && <img src={signatureSignedUrl} alt="Assinatura" className="lab-report-signature-image" />}
+                            <div className="hemo-signature-name" style={{ marginTop: signatureSignedUrl ? '2px' : '20px' }}>
+                                {selectedExam.responsible_name.toUpperCase()}
+                                {selectedExam.responsible_crbm && <><br /><span style={{ fontWeight: 400, fontSize: '0.78em' }}>Biomédico(a) — CRBM {selectedExam.responsible_crbm}</span></>}
+                            </div>
+                            {selectedExam.checked_at && (
+                                <div className="hemo-signature-date">
+                                    Conferido e assinado eletronicamente em {new Date(selectedExam.checked_at).toLocaleString('pt-BR')}
+                                </div>
+                            )}
+                        </>
+                    ) : (
+                        <>
+                            <div className="hemo-signature-line"></div>
+                            <div className="hemo-signature-name">Biomédico(a) Responsável</div>
+                            {selectedExam?.released_at && <div className="hemo-signature-date">Liberado eletronicamente em {new Date(selectedExam.released_at).toLocaleString('pt-BR')}</div>}
+                            <div style={{ fontSize: '0.7em', color: '#94a3b8', marginTop: '2px' }}>Dados profissionais indisponíveis para este laudo anterior.</div>
+                        </>
+                    )}
+                </div>
+                <div className="hemo-footer-address">Rua Imperador Dom Pedro II, 76 - Santo Antônio - Bezerros - PE - CEP: 55.660-000</div>
+            </div>
+        </div>
+    );
+};
+
+const LaudoCitologia = ({
+    selectedExam,
+    examDetails,
+    patientCode,
+    formatAttendanceOrigin,
+    signatureSignedUrl,
+    isComposed = false,
+    pageSlice = null
+}) => {
+    const emissionAt = React.useContext(EmissionAtContext);
+    const reportData = buildCitologiaReportData(selectedExam, examDetails || []);
+    const allBlocks = reportData.blocks;
+
+    const visibleBlocks = pageSlice
+        ? allBlocks.slice(pageSlice.blockStart, pageSlice.blockEnd + 1)
+        : allBlocks;
+
+    const renderBlock = (block, absoluteIndex) => {
+        if (block.kind === 'header') {
+            return (
+                <div
+                    key={block.key}
+                    className="laudo-citologia-header-block"
+                    data-cit-block-index={absoluteIndex}
+                >
+                    <h3 className="laudo-citologia-title">{block.title}</h3>
+                    <div className="laudo-citologia-protocol-box">
+                        <span className="laudo-citologia-protocol-label">{block.protocolLabel}:</span>{' '}
+                        <span className="laudo-citologia-protocol-value">
+                            {block.protocolValue || '---'}
+                        </span>
+                    </div>
+                </div>
+            );
+        }
+
+        if (block.kind === 'field') {
+            return (
+                <div
+                    key={block.key}
+                    className={`laudo-citologia-paragraph-block${block.isFirstOfField ? ' is-field-start' : ' is-field-continuation'}${block.isLastOfField ? ' is-field-end' : ''}`}
+                    data-cit-block-index={absoluteIndex}
+                >
+                    {block.isFirstOfField && block.label && (
+                        <div className="laudo-citologia-field-title">{block.label}:</div>
+                    )}
+                    <div className={`laudo-citologia-field-text${block.isEmpty ? ' is-empty' : ''}`}>
+                        {block.isEmpty ? '---' : (block.text === '' ? '\u00A0' : block.text)}
+                    </div>
+                </div>
+            );
+        }
+
+        if (block.kind === 'general_observation') {
+            return (
+                <div
+                    key={block.key}
+                    className={`laudo-citologia-obs-block${block.isFirstOfField ? ' is-field-start' : ' is-field-continuation'}${block.isLastOfField ? ' is-field-end' : ''}`}
+                    data-cit-block-index={absoluteIndex}
+                >
+                    {block.isFirstOfField && block.label && (
+                        <div className="laudo-citologia-field-title">{block.label}:</div>
+                    )}
+                    <div className="laudo-citologia-field-text">
+                        {block.text === '' ? '\u00A0' : block.text}
+                    </div>
+                </div>
+            );
+        }
+
+        if (block.kind === 'technical_note') {
+            return (
+                <div
+                    key={block.key}
+                    className="laudo-citologia-technical-note"
+                    data-cit-block-index={absoluteIndex}
+                >
+                    {block.text}
+                </div>
+            );
+        }
+
+        return null;
+    };
+
+    return (
+        <div className={`hemo-compact-container laudo-citologia-container${isComposed ? ' laudo-model-composed' : ''}`}>
+            <div className="hemo-report-main">
+                <div className="hemo-header">
+                    <div className="hemo-header-logo">
+                        <img src="/logo-laboratorio.png" alt="Logo" className="print-logo-img" onError={(e) => { e.target.style.display = 'none'; }} />
+                    </div>
+                    <div className="hemo-header-center">
+                        <h2>LABORATÓRIO MUNICIPAL<br/>LINDOBERG CÂNDIDO DE SOUZA</h2>
+                        <p>Sistema Gestão Pública Inteligente</p>
+                    </div>
+                    <div className="hemo-header-right">
+                        <img src="/logo-bezerros.png" alt="Prefeitura" onError={(e) => { e.target.style.display = 'none'; }} />
+                    </div>
+                </div>
+
+                <div className="hemo-patient-box">
+                    <div className="hemo-patient-col">
+                        <div><span className="hemo-lbl">Paciente:</span> {selectedExam?.pacienteNome}</div>
+                        <div><span className="hemo-lbl">Médico:</span> {selectedExam?.medico || 'NÃO INFORMADO'}</div>
+                        <div><span className="hemo-lbl">Cód. Paciente:</span> {patientCode || selectedExam?.pacienteCode || selectedExam?.patientCode || '---'}</div>
+                        <div><span className="hemo-lbl">Data Nasc.:</span> {selectedExam?.pacienteDataNascimento}</div>
+                        <div>
+                            <span className="hemo-lbl">Cadastro:</span> {formatCompactDateTime(selectedExam?.attendance_created_at || selectedExam?.created_at)}
+                            <span style={{ display: 'inline-block', width: '12px' }}></span>
+                            <span className="hemo-lbl">Conferência:</span> {formatCompactDateTime(selectedExam?.checked_at || selectedExam?.released_at)}
+                        </div>
+                        <div><span className="hemo-lbl">Emissão:</span> {formatCompactDateTime(emissionAt)}</div>
+                    </div>
+                    <div className="hemo-patient-col right">
+                        <div><span className="hemo-lbl">Idade:</span> {selectedExam?.pacienteIdade}</div>
+                        <div><span className="hemo-lbl">Sexo:</span> {selectedExam?.pacienteSexo || 'NÃO INFORMADO'}</div>
+                        <div><span className="hemo-lbl">RG:</span> {selectedExam?.pacienteRg || '---'}</div>
+                        <div><span className="hemo-lbl">CPF:</span> {selectedExam?.pacienteCpf ? formatCpf(selectedExam.pacienteCpf) : '---'}</div>
+                        <div><span className="hemo-lbl">CNS:</span> {selectedExam?.pacienteCns || '---'}</div>
+                        <div><span className="hemo-lbl">Origem:</span> {formatAttendanceOrigin && selectedExam?.attendance_origin ? formatAttendanceOrigin(selectedExam?.attendance_origin) : ''}</div>
+                    </div>
+                </div>
+
+                <div className="laudo-citologia-body">
+                    {pageSlice?.isContinuation && (
+                        <div className="laudo-citologia-continuation-header">
+                            <span className="laudo-citologia-continuation-title">
+                                {reportData.title} (Continuação — {pageSlice.sliceIndex + 1}/{pageSlice.totalSlices})
+                            </span>
+                            {reportData.protocolValue && (
+                                <span className="laudo-citologia-continuation-protocol">
+                                    <strong>Protocolo interno:</strong> {reportData.protocolValue}
+                                </span>
+                            )}
+                        </div>
+                    )}
+
+                    {visibleBlocks.map((block, idx) => {
+                        const absoluteIndex = pageSlice ? pageSlice.blockStart + idx : idx;
+                        return renderBlock(block, absoluteIndex);
+                    })}
                 </div>
             </div>
 
@@ -1937,7 +2117,7 @@ const LaudoExameSimples = ({ selectedExam, examDetails, loadingDetails, formatDa
 
 const LaudoExameRender = ({ examData, formatDateTimeH, formatAttendanceOrigin, statusReal, patientCode, isComposed = false }) => {
     if (!examData) return null;
-    const { exam, details, signatureSignedUrl, history } = examData;
+    const { exam, details, signatureSignedUrl, history, citologiaPageSlice } = examData;
     const examCode = getExamCode(exam);
 
     if (examCode === 'HEMO') {
@@ -1946,6 +2126,8 @@ const LaudoExameRender = ({ examData, formatDateTimeH, formatAttendanceOrigin, s
         return <LaudoURI selectedExam={exam} examDetails={details} formatDateTimeH={formatDateTimeH} patientCode={patientCode} formatAttendanceOrigin={formatAttendanceOrigin} signatureSignedUrl={signatureSignedUrl} isComposed={isComposed} />;
     } else if (examCode === 'PAR') {
         return <LaudoPAR selectedExam={exam} examDetails={details} formatDateTimeH={formatDateTimeH} patientCode={patientCode} formatAttendanceOrigin={formatAttendanceOrigin} signatureSignedUrl={signatureSignedUrl} isComposed={isComposed} />;
+    } else if (isCitologiaExam(examCode)) {
+        return <LaudoCitologia selectedExam={exam} examDetails={details} patientCode={patientCode} formatAttendanceOrigin={formatAttendanceOrigin} signatureSignedUrl={signatureSignedUrl} isComposed={isComposed} pageSlice={citologiaPageSlice || null} />;
     } else {
         return <LaudoExameSimples selectedExam={exam} examDetails={details} loadingDetails={false} formatDateTimeH={formatDateTimeH} patientCode={patientCode} formatAttendanceOrigin={formatAttendanceOrigin} signatureSignedUrl={signatureSignedUrl} historyProp={history} isComposed={isComposed} />;
     }
@@ -2003,7 +2185,7 @@ const LaudoA4Page = ({ pageExamData, pageNumber, patientCode, selectedProtocol, 
             <div className="lab-composed-exams">
                 {pageExamData.map((examData, idx) => (
                     <div
-                        key={examData.exam.id}
+                        key={`${examData.exam.id}-${examData.citologiaPageSlice?.sliceIndex ?? 0}`}
                         className="lab-composed-exam-block"
                         data-composed-exam-id={examData.exam.id}
                         data-composed-exam-code={getExamCode(examData.exam)}
@@ -2766,11 +2948,13 @@ const LaboratorioLaudos = () => {
         }
 
         const heightById = {};
+        const examBlockElById = {};
         examBlocks.forEach(block => {
             const resultId = block.dataset.composedExamId;
             const wrapperRect = block.getBoundingClientRect();
             const visualHeight = getElementVisualHeight(block);
             heightById[resultId] = visualHeight;
+            examBlockElById[resultId] = block;
 
             console.debug('[Paginação A4] Altura do exame', {
                 resultId,
@@ -2803,10 +2987,54 @@ const LaboratorioLaudos = () => {
 
             const responsibleKey = getPaginationResponsibleKey(examData);
             const isHemo = examCode === 'HEMO';
+            const isCitologia = isCitologiaExam(examCode);
             const isOversized = examHeight > availableExamHeight;
 
             if (isHemo) {
                 flushPage();
+                pages.push({
+                    exams: [examData],
+                    usedHeight: examHeight,
+                    availableHeight: availableExamHeight,
+                    responsibleKey,
+                    exclusive: true,
+                    oversized: isOversized
+                });
+                return;
+            }
+
+            if (isCitologia) {
+                flushPage();
+                if (isOversized && examBlockElById[resultId]) {
+                    const citBlockNodes = Array.from(
+                        examBlockElById[resultId].querySelectorAll('[data-cit-block-index]')
+                    );
+                    if (citBlockNodes.length > 1) {
+                        const citBlockHeights = citBlockNodes.map(node => {
+                            const rect = node.getBoundingClientRect();
+                            const style = window.getComputedStyle(node);
+                            const marginTop = Number.parseFloat(style.marginTop) || 0;
+                            const marginBottom = Number.parseFloat(style.marginBottom) || 0;
+                            return Math.ceil(rect.height + marginTop + marginBottom);
+                        });
+                        const citSlices = paginateCitologiaBlockHeights(
+                            citBlockHeights,
+                            availableExamHeight,
+                            52
+                        );
+                        citSlices.forEach(slice => {
+                            pages.push({
+                                exams: [{ ...examData, citologiaPageSlice: slice }],
+                                usedHeight: slice.usedHeight,
+                                availableHeight: availableExamHeight,
+                                responsibleKey,
+                                exclusive: true,
+                                oversized: slice.usedHeight > availableExamHeight
+                            });
+                        });
+                        return;
+                    }
+                }
                 pages.push({
                     exams: [examData],
                     usedHeight: examHeight,
@@ -3113,9 +3341,9 @@ const LaboratorioLaudos = () => {
                 const movedExamCode =
                     getExamCode(movedExam.exam);
 
-                if (movedExamCode === 'HEMO') {
+                if (movedExamCode === 'HEMO' || isCitologiaExam(movedExamCode)) {
                     console.error(
-                        '[Paginação A4] O HEMO não pode ser movido para outra página.'
+                        `[Paginação A4] O exame exclusivo ${movedExamCode} não pode ser movido para outra página.`
                     );
 
                     return previousPlan;
@@ -3903,13 +4131,15 @@ const LaboratorioLaudos = () => {
                     const pacienteInfo = `Paciente: ${selectedExam.pacienteNome || ''} | RG: ${selectedExam.pacienteRg || '---'} | Protocolo: ${selectedExam.protocolo || ''} | Data: ${selectedExam.dataAtendimento || ''}`;
                     pdf.text(pacienteInfo, 14, 17.5);
 
-                    // Cabeçalho da tabela de parâmetros
-                    pdf.setFontSize(7);
-                    pdf.setTextColor(51, 65, 85); // #334155
-                    pdf.setFont("helvetica", "bold");
-                    pdf.text("PARÂMETRO", 14, 23);
-                    pdf.text("RESULTADO", 86, 23);
-                    pdf.text("VALOR DE REFERÊNCIA", 124, 23);
+                    // Cabeçalho da tabela de parâmetros (não se aplica ao formato descritivo da citologia)
+                    if (!isCitologiaExam(selectedExam.exameCodigo)) {
+                        pdf.setFontSize(7);
+                        pdf.setTextColor(51, 65, 85); // #334155
+                        pdf.setFont("helvetica", "bold");
+                        pdf.text("PARÂMETRO", 14, 23);
+                        pdf.text("RESULTADO", 86, 23);
+                        pdf.text("VALOR DE REFERÊNCIA", 124, 23);
+                    }
                     
                     // Linha divisória inferior
                     pdf.setDrawColor(203, 213, 225); // #cbd5e1
@@ -4917,6 +5147,14 @@ const LaboratorioLaudos = () => {
                                             const min = String(d.getMinutes()).padStart(2, '0');
                                             return `${dd}/${mm}/${yyyy} às ${HH}:${min}h`;
                                         }}
+                                        patientCode={selectedProtocol?.pacienteCode}
+                                        formatAttendanceOrigin={formatAttendanceOrigin}
+                                        signatureSignedUrl={signatureSignedUrl}
+                                    />
+                                ) : isCitologiaExam(getExamCode(selectedExam)) ? (
+                                    <LaudoCitologia
+                                        selectedExam={selectedExam}
+                                        examDetails={examDetails}
                                         patientCode={selectedProtocol?.pacienteCode}
                                         formatAttendanceOrigin={formatAttendanceOrigin}
                                         signatureSignedUrl={signatureSignedUrl}

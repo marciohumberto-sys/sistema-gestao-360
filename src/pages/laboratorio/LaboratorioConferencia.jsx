@@ -32,6 +32,13 @@ import {
     URI_PARAM_CANONICAL_KEYS, 
     expandUriFieldValue 
 } from '../../utils/uriHelpers';
+import {
+    isCitologiaExam,
+    isCitologiaShortParam,
+    isCitologiaMultilineParam,
+    getCitologiaParamCode,
+    sortCitologiaParameters
+} from '../../utils/citologiaHelpers';
 
 const getLocalDateInputValue = (date = new Date()) => {
     const year = date.getFullYear();
@@ -716,6 +723,7 @@ const LaboratorioConferencia = () => {
 
     const isHemo = isHemoExam(selectedExam?.exameCodigo);
     const isUri = isUriExam(selectedExam?.exameCodigo);
+    const isCitologia = isCitologiaExam(selectedExam?.exameCodigo);
 
     return (
         <div className="lab-conf-container">
@@ -1177,6 +1185,16 @@ const LaboratorioConferencia = () => {
                                 handleSaveParam={handleSaveParam}
                                 saving={saving}
                                 isAbnormal={isAbnormal}
+                                canWrite={canWriteLaboratorio(role) && selectedExam?.status !== 'LIBERADO'}
+                            />
+                        ) : isCitologia ? (
+                            <CitologiaExamView
+                                examDetails={examDetails}
+                                selectedExam={selectedExam}
+                                editingParam={editingParam}
+                                setEditingParam={setEditingParam}
+                                handleSaveParam={handleSaveParam}
+                                saving={saving}
                                 canWrite={canWriteLaboratorio(role) && selectedExam?.status !== 'LIBERADO'}
                             />
                         ) : (
@@ -2249,6 +2267,195 @@ const UriExamView = ({ examDetails, selectedExam, selectedProtocol, editingParam
                         </button>
                     )}
                 </div>
+            )}
+        </div>
+    );
+};
+
+/* ==========================================================================
+   SUB-COMPONENTE: CITOLOGIA ONCÓTICA CÉRVICO-VAGINAL (CIT)
+   ========================================================================== */
+const CitologiaExamView = ({ examDetails, selectedExam, editingParam, setEditingParam, handleSaveParam, saving, canWrite }) => {
+    const orderedParams = sortCitologiaParameters(examDetails || []);
+    const shortParams = orderedParams.filter(p => isCitologiaShortParam(getCitologiaParamCode(p)));
+    const descriptiveParams = orderedParams.filter(p => isCitologiaMultilineParam(getCitologiaParamCode(p)) || !isCitologiaShortParam(getCitologiaParamCode(p)));
+
+    const getRawTextValue = (param) => {
+        if (param?.value_text !== null && param?.value_text !== undefined) {
+            return String(param.value_text);
+        }
+        if (param?.value_numeric !== null && param?.value_numeric !== undefined) {
+            return String(param.value_numeric);
+        }
+        return '';
+    };
+
+    const generalObservation = typeof selectedExam?.general_observation === 'string'
+        ? selectedExam.general_observation.trim()
+        : '';
+
+    return (
+        <div className="conf-citologia-container">
+            {shortParams.length > 0 && (
+                <section className="conf-citologia-section">
+                    <div className="conf-citologia-section-header">IDENTIFICAÇÃO E AMOSTRA</div>
+                    <div className="conf-citologia-short-grid">
+                        {shortParams.map((param) => {
+                            const rawValue = getRawTextValue(param);
+                            const isEditing = editingParam?.id === param.id;
+
+                            return (
+                                <div key={param.id} className="conf-citologia-short-item">
+                                    <div className="conf-citologia-field-header">
+                                        <span className="conf-citologia-field-title">
+                                            {param.parameter_name || param.name || param.parameter_code}
+                                        </span>
+                                        {!isEditing && canWrite && (
+                                            <button
+                                                type="button"
+                                                className="conf-citologia-edit-btn"
+                                                onClick={() => setEditingParam({ id: param.id, value: rawValue, isText: true })}
+                                                disabled={saving || !!editingParam}
+                                                title="Editar campo"
+                                            >
+                                                <Edit2 size={12} />
+                                                <span>Editar</span>
+                                            </button>
+                                        )}
+                                    </div>
+
+                                    {isEditing ? (
+                                        <div className="conf-citologia-edit-block">
+                                            <input
+                                                type="text"
+                                                className="conf-citologia-input"
+                                                value={editingParam.value}
+                                                onChange={(e) => setEditingParam({ ...editingParam, value: e.target.value })}
+                                                autoFocus
+                                                onKeyDown={(e) => {
+                                                    if (e.key === 'Escape') {
+                                                        e.preventDefault();
+                                                        setEditingParam(null);
+                                                    }
+                                                }}
+                                                disabled={saving}
+                                            />
+                                            <div className="conf-citologia-edit-actions">
+                                                <button
+                                                    type="button"
+                                                    className="conf-btn-save-mini"
+                                                    onClick={() => handleSaveParam(param)}
+                                                    disabled={saving}
+                                                    title="Salvar alteração"
+                                                >
+                                                    <Save size={12} /> Salvar
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    className="conf-btn-cancel-mini"
+                                                    onClick={() => setEditingParam(null)}
+                                                    disabled={saving}
+                                                    title="Cancelar edição"
+                                                >
+                                                    <X size={12} /> Cancelar
+                                                </button>
+                                            </div>
+                                        </div>
+                                    ) : (
+                                        <div className={`conf-citologia-short-value ${!rawValue.trim() ? 'is-empty' : ''}`}>
+                                            {rawValue.trim() ? rawValue : 'Não informado'}
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        })}
+                    </div>
+                </section>
+            )}
+
+            {descriptiveParams.length > 0 && (
+                <section className="conf-citologia-section">
+                    <div className="conf-citologia-section-header">DESCRIÇÃO CITOPATOLÓGICA</div>
+                    <div className="conf-citologia-descriptive-list">
+                        {descriptiveParams.map((param) => {
+                            const rawValue = getRawTextValue(param);
+                            const isEditing = editingParam?.id === param.id;
+
+                            return (
+                                <div key={param.id} className="conf-citologia-descriptive-card">
+                                    <div className="conf-citologia-field-header">
+                                        <span className="conf-citologia-field-title">
+                                            {param.parameter_name || param.name || param.parameter_code}
+                                        </span>
+                                        {!isEditing && canWrite && (
+                                            <button
+                                                type="button"
+                                                className="conf-citologia-edit-btn"
+                                                onClick={() => setEditingParam({ id: param.id, value: rawValue, isText: true })}
+                                                disabled={saving || !!editingParam}
+                                                title="Editar descrição"
+                                            >
+                                                <Edit2 size={12} />
+                                                <span>Editar</span>
+                                            </button>
+                                        )}
+                                    </div>
+
+                                    {isEditing ? (
+                                        <div className="conf-citologia-edit-block">
+                                            <textarea
+                                                className="conf-citologia-textarea"
+                                                value={editingParam.value}
+                                                onChange={(e) => setEditingParam({ ...editingParam, value: e.target.value })}
+                                                autoFocus
+                                                onKeyDown={(e) => {
+                                                    if (e.key === 'Escape') {
+                                                        e.preventDefault();
+                                                        setEditingParam(null);
+                                                    }
+                                                }}
+                                                disabled={saving}
+                                            />
+                                            <div className="conf-citologia-edit-actions">
+                                                <button
+                                                    type="button"
+                                                    className="conf-btn-save-mini"
+                                                    onClick={() => handleSaveParam(param)}
+                                                    disabled={saving}
+                                                    title="Salvar alteração"
+                                                >
+                                                    <Save size={12} /> Salvar
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    className="conf-btn-cancel-mini"
+                                                    onClick={() => setEditingParam(null)}
+                                                    disabled={saving}
+                                                    title="Cancelar edição"
+                                                >
+                                                    <X size={12} /> Cancelar
+                                                </button>
+                                            </div>
+                                        </div>
+                                    ) : (
+                                        <div className={`conf-citologia-descriptive-value ${!rawValue.trim() ? 'is-empty' : ''}`}>
+                                            {rawValue.trim() ? rawValue : 'Não informado'}
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        })}
+                    </div>
+                </section>
+            )}
+
+            {generalObservation && (
+                <section className="conf-citologia-section">
+                    <div className="conf-citologia-section-header">OBSERVAÇÃO GERAL DO EXAME</div>
+                    <div className="conf-citologia-general-obs">
+                        {generalObservation}
+                    </div>
+                </section>
             )}
         </div>
     );
