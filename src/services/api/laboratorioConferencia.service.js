@@ -1,4 +1,52 @@
 import { supabase } from '../../lib/supabase';
+import {
+    CITOLOGIA_EXAM_CODE,
+    LAB_EXAM_CATEGORIES,
+    isCitologiaExam,
+    matchesExamCategory
+} from '../../utils/citologiaHelpers';
+
+const citologiaExamIdsCache = new Map();
+
+const normalizeConferenciaCategory = (categoria) => {
+    if (categoria === undefined || categoria === null) return null;
+    const normalized = String(categoria).trim().toUpperCase();
+    if (normalized === LAB_EXAM_CATEGORIES.GERAIS || normalized === LAB_EXAM_CATEGORIES.CITOLOGIA) {
+        return normalized;
+    }
+    return null;
+};
+
+const resolveCitologiaExamIds = async (tenantId = null) => {
+    const cacheKey = tenantId ? String(tenantId) : '__rls__';
+    const cached = citologiaExamIdsCache.get(cacheKey);
+    if (Array.isArray(cached) && cached.length > 0) {
+        return cached;
+    }
+
+    // Não filtra is_active para considerar também exames CIT históricos desativados
+    let query = supabase
+        .from('lab_exams')
+        .select('id, code, tenant_id')
+        .ilike('code', CITOLOGIA_EXAM_CODE);
+
+    if (tenantId) {
+        query = query.eq('tenant_id', tenantId);
+    }
+
+    const { data, error } = await query;
+    if (error) throw error;
+
+    const ids = (data || [])
+        .filter(row => isCitologiaExam(row.code))
+        .map(row => row.id)
+        .filter(Boolean);
+
+    if (ids.length > 0) {
+        citologiaExamIdsCache.set(cacheKey, ids);
+    }
+    return ids;
+};
 
 export const laboratorioConferenciaService = {
     formatDateOnly: (dateString) => {
@@ -9,7 +57,19 @@ export const laboratorioConferenciaService = {
         const [year, month, day] = parts;
         return `${day}/${month}/${year}`;
     },
-    getVizinhoConferencia: async (currentPatientCode, direction, statusFilter) => {
+    getVizinhoConferencia: async (currentPatientCode, direction, statusFilter = 'TODOS', options = {}) => {
+        const activeCategory = normalizeConferenciaCategory(options?.categoria);
+        const tenantId = options?.tenantId || null;
+
+        let citologiaExamIds = [];
+        if (activeCategory) {
+            citologiaExamIds = await resolveCitologiaExamIds(tenantId);
+            if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA && citologiaExamIds.length === 0) {
+                return null;
+            }
+        }
+
+        const BATCH_SIZE = 20;
         let hasMore = true;
         let referenceCode = currentPatientCode;
         
@@ -17,9 +77,9 @@ export const laboratorioConferenciaService = {
             let patQuery = supabase.from('lab_patients').select('id, code');
             
             if (direction === 'next') {
-                patQuery = patQuery.lt('code', referenceCode).order('code', { ascending: false }).limit(20);
+                patQuery = patQuery.lt('code', referenceCode).order('code', { ascending: false }).limit(BATCH_SIZE);
             } else {
-                patQuery = patQuery.gt('code', referenceCode).order('code', { ascending: true }).limit(20);
+                patQuery = patQuery.gt('code', referenceCode).order('code', { ascending: true }).limit(BATCH_SIZE);
             }
             
             const { data: patients, error: patErr } = await patQuery;
@@ -30,7 +90,7 @@ export const laboratorioConferenciaService = {
             const patIds = patients.map(p => p.id);
             
             let attQuery = supabase.from('lab_attendances')
-                .select('id, protocol_number, patient_id')
+                .select('id, protocol_number, patient_id, attendance_date')
                 .in('patient_id', patIds);
                 
             const { data: attendances, error: attErr } = await attQuery;
@@ -42,6 +102,12 @@ export const laboratorioConferenciaService = {
                 let resQuery = supabase.from('lab_results')
                     .select('attendance_id, exam_id, status')
                     .in('attendance_id', attIds);
+
+                if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
+                    resQuery = resQuery.in('exam_id', citologiaExamIds);
+                } else if (activeCategory === LAB_EXAM_CATEGORIES.GERAIS && citologiaExamIds.length > 0) {
+                    resQuery = resQuery.not('exam_id', 'in', `(${citologiaExamIds.join(',')})`);
+                }
                     
                 if (statusFilter === 'LIBERADO') {
                     resQuery = resQuery.eq('status', 'LIBERADO');
@@ -58,17 +124,23 @@ export const laboratorioConferenciaService = {
                     const examIds = [...new Set(results.map(r => r.exam_id))];
                     
                     const { data: exams, error: exErr } = await supabase.from('lab_exams')
-                        .select('id, requires_conference')
+                        .select('id, code, requires_conference')
                         .in('id', examIds)
                         .eq('requires_conference', true);
                         
                     if (exErr) throw exErr;
                     
-                    if (exams && exams.length > 0) {
-                        const validExamIds = new Set(exams.map(e => e.id));
+                    const filteredExams = activeCategory
+                        ? (exams || []).filter(e => matchesExamCategory(e.code, activeCategory))
+                        : (exams || []);
+
+                    if (filteredExams.length > 0) {
+                        const validExamIds = new Set(filteredExams.map(e => e.id));
                         
                         for (const pat of patients) {
-                            const patAtts = attendances.filter(a => a.patient_id === pat.id);
+                            const patAtts = attendances
+                                .filter(a => a.patient_id === pat.id)
+                                .sort((a, b) => new Date(b.attendance_date || 0) - new Date(a.attendance_date || 0));
                             for (const att of patAtts) {
                                 const patResults = results.filter(r => r.attendance_id === att.id);
                                 const hasValid = patResults.some(r => validExamIds.has(r.exam_id));
@@ -81,13 +153,28 @@ export const laboratorioConferenciaService = {
                 }
             }
             
-            referenceCode = patients[patients.length - 1].code;
+            if (patients.length < BATCH_SIZE) {
+                hasMore = false;
+            } else {
+                referenceCode = patients[patients.length - 1].code;
+            }
         }
         return null;
     },
 
     buscarExamesParaConferencia: async (filters = {}) => {
         try {
+            const activeCategory = normalizeConferenciaCategory(filters.categoria);
+            let citologiaExamIds = [];
+            if (activeCategory) {
+                citologiaExamIds = await resolveCitologiaExamIds(filters.tenantId || null);
+                if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA && citologiaExamIds.length === 0) {
+                    const empty = [];
+                    empty.totalAttendancesReal = 0;
+                    return empty;
+                }
+            }
+
             let patients = [];
             let matchedPatientIds = new Set();
 
@@ -104,17 +191,21 @@ export const laboratorioConferenciaService = {
                 if (patError) throw patError;
                 
                 patients = patData || [];
-                if (patients.length === 0) return [];
+                if (patients.length === 0) {
+                    const empty = [];
+                    empty.totalAttendancesReal = 0;
+                    return empty;
+                }
                 
                 patients.forEach(p => matchedPatientIds.add(p.id));
             }
 
             // Passo 1B: Filtrar atendimentos com inner join no lab_results e lab_patients
             const statusFilter = filters.status;
-            let selectStr = 'id, protocol_number, patient_id, attendance_date, requesting_doctor, delivery_location, agreement, attendance_origin, lab_results!inner(status), lab_patients!inner(code)';
+            let selectStr = 'id, protocol_number, patient_id, attendance_date, requesting_doctor, delivery_location, agreement, attendance_origin, lab_results!inner(status, exam_id), lab_patients!inner(code)';
             
             // Query para contar o total real (independente do limite de 1000 registros do PostgREST)
-            let countQuery = supabase.from('lab_attendances').select('id, lab_results!inner(status), lab_patients!inner(code)', { count: 'exact', head: true });
+            let countQuery = supabase.from('lab_attendances').select('id, lab_results!inner(status, exam_id), lab_patients!inner(code)', { count: 'exact', head: true });
             
             let attendancesQuery = supabase.from('lab_attendances').select(selectStr);
             
@@ -133,6 +224,15 @@ export const laboratorioConferenciaService = {
             if (matchedPatientIds.size > 0) {
                 attendancesQuery = attendancesQuery.in('patient_id', Array.from(matchedPatientIds));
                 countQuery = countQuery.in('patient_id', Array.from(matchedPatientIds));
+            }
+
+            // Aplicar o filtro de categoria diretamente no inner join de lab_results antes dos limites do banco
+            if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
+                attendancesQuery = attendancesQuery.in('lab_results.exam_id', citologiaExamIds);
+                countQuery = countQuery.in('lab_results.exam_id', citologiaExamIds);
+            } else if (activeCategory === LAB_EXAM_CATEGORIES.GERAIS && citologiaExamIds.length > 0) {
+                attendancesQuery = attendancesQuery.not('lab_results.exam_id', 'in', `(${citologiaExamIds.join(',')})`);
+                countQuery = countQuery.not('lab_results.exam_id', 'in', `(${citologiaExamIds.join(',')})`);
             }
 
             // Aplicar o filtro de status diretamente na raiz
@@ -155,7 +255,11 @@ export const laboratorioConferenciaService = {
             
             const attendances = attRes.data;
             const totalAttendances = countRes.count || 0;
-            if (!attendances || attendances.length === 0) return [];
+            if (!attendances || attendances.length === 0) {
+                const empty = [];
+                empty.totalAttendancesReal = 0;
+                return empty;
+            }
             
             let filteredAttendances = attendances;
 
@@ -172,11 +276,15 @@ export const laboratorioConferenciaService = {
                     if (patData) patients = patients.concat(patData);
                 }
             }
-            if (filteredAttendances.length === 0) return [];
+            if (filteredAttendances.length === 0) {
+                const empty = [];
+                empty.totalAttendancesReal = 0;
+                return empty;
+            }
 
             const attIds = filteredAttendances.map(a => a.id);
 
-            // Passo 2: Buscar resultados (exames) com status filtrado
+            // Passo 2: Buscar resultados (exames) com status e categoria filtrados
             
             let results = [];
             for (let i = 0; i < attIds.length; i += 100) {
@@ -185,6 +293,12 @@ export const laboratorioConferenciaService = {
                     .from('lab_results')
                     .select('id, attendance_id, exam_id, status, created_at, checked_by, released_by, responsible_name')
                     .in('attendance_id', chunk);
+
+                if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
+                    query = query.in('exam_id', citologiaExamIds);
+                } else if (activeCategory === LAB_EXAM_CATEGORIES.GERAIS && citologiaExamIds.length > 0) {
+                    query = query.not('exam_id', 'in', `(${citologiaExamIds.join(',')})`);
+                }
 
                 // Filtro de status
                 if (statusFilter === 'LIBERADO') {
@@ -202,7 +316,11 @@ export const laboratorioConferenciaService = {
                 if (resData) results = results.concat(resData);
             }
             
-            if (results.length === 0) return [];
+            if (results.length === 0) {
+                const empty = [];
+                empty.totalAttendancesReal = 0;
+                return empty;
+            }
 
             // Passo 3: Buscar exames correspondentes
             const examIds = [...new Set(results.map(r => r.exam_id))];
@@ -217,13 +335,23 @@ export const laboratorioConferenciaService = {
                 if (exData) exams = exams.concat(exData);
             }
 
-            // Exige conferência
-            exams = exams.filter(e => e.requires_conference === true);
+            // Exige conferência + filtro defensivo por código da categoria ativa
+            exams = exams.filter(e => {
+                if (e.requires_conference !== true) return false;
+                if (activeCategory) {
+                    return matchesExamCategory(e.code, activeCategory);
+                }
+                return true;
+            });
 
             const validExamIds = exams.map(e => e.id);
             results = results.filter(r => validExamIds.includes(r.exam_id));
 
-            if (results.length === 0) return [];
+            if (results.length === 0) {
+                const empty = [];
+                empty.totalAttendancesReal = 0;
+                return empty;
+            }
 
             // Passo 4: Mapeamento final da fila de exames
             const patientMap = {};
@@ -295,7 +423,10 @@ export const laboratorioConferenciaService = {
                 return codeB - codeA;
             });
 
-            fila.totalAttendancesReal = totalAttendances;
+            const distinctAttendancesInFila = new Set(fila.map(f => f.protocolo)).size;
+            fila.totalAttendancesReal = attendances.length >= 1000
+                ? Math.max(totalAttendances, distinctAttendancesInFila)
+                : distinctAttendancesInFila;
 
             return fila;
         } catch (error) {

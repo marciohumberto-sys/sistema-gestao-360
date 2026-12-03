@@ -33,7 +33,9 @@ import {
     expandUriFieldValue 
 } from '../../utils/uriHelpers';
 import {
+    LAB_EXAM_CATEGORIES,
     isCitologiaExam,
+    matchesExamCategory,
     isCitologiaShortParam,
     isCitologiaMultilineParam,
     getCitologiaParamCode,
@@ -91,6 +93,12 @@ const LaboratorioConferencia = () => {
     const { tenantLink, isSuperAdmin, authUser } = useAuth();
     const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
     const currentUserRole = isSuperAdmin ? 'SUPERADMIN' : String(tenantLink?.role || tenantLink?.profile || '').trim().toUpperCase();
+    const currentTenantId = tenantLink?.tenant_id || tenantLink?.id || null;
+
+    const [activeCategory, setActiveCategory] = useState(LAB_EXAM_CATEGORIES.GERAIS);
+    const activeCategoryRef = useRef(LAB_EXAM_CATEGORIES.GERAIS);
+    const searchRequestIdRef = useRef(0);
+    const detailRequestIdRef = useRef(0);
     
     
 
@@ -134,19 +142,25 @@ const LaboratorioConferencia = () => {
         canScrollRight: false
     });
 
+    const isOperationInProgress = saving || returning || reopeningResult;
+
     const handleOpenReopenModal = () => {
         if (selectedExam?.status !== 'LIBERADO' || !canSeeReopenButton || !isOwnerOfReleasedResult || reopeningResult) return;
+        if (!matchesExamCategory(selectedExam?.exameCodigo, activeCategoryRef.current)) return;
         setShowReopenModal(true);
     };
 
     const handleConfirmReopen = async () => {
         if (!selectedExam?.id || reopeningResult) return;
+        const reopenCategory = activeCategoryRef.current;
+        if (!matchesExamCategory(selectedExam.exameCodigo, reopenCategory)) return;
 
         try {
             setReopeningResult(true);
             setFeedbackMsg(null);
 
             await laboratorioResultadosService.reabrirResultadoParaCorrecao(selectedExam.id);
+            if (activeCategoryRef.current !== reopenCategory) return;
             
             setShowReopenModal(false);
 
@@ -168,12 +182,14 @@ const LaboratorioConferencia = () => {
             const updatedSearchResults = searchResults.map(ex => 
                 ex.id === selectedExam.id ? { ...ex, status: 'DIGITADO' } : ex
             );
+            updatedSearchResults.totalAttendancesReal = searchResults.totalAttendancesReal;
             setSearchResults(updatedSearchResults);
             
             // Recarrega apenas os dados do exame sem tirar o usuário do lugar
             await handleSelectExam(updatedExam);
             
         } catch (error) {
+            if (activeCategoryRef.current !== reopenCategory) return;
             console.error('[LaboratorioConferencia] Erro ao reabrir resultado:', error);
             setFeedbackMsg({
                 type: 'error',
@@ -283,12 +299,15 @@ const LaboratorioConferencia = () => {
     };
 
     const filteredResults = useMemo(() => {
-        if (!localSearch) return searchResults;
+        const categoryFiltered = (searchResults || []).filter(item =>
+            matchesExamCategory(item.exameCodigo, activeCategory)
+        );
+        if (!localSearch) return categoryFiltered;
         const lower = localSearch.toLowerCase().trim();
         const removeAccents = str => str.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
         const term = removeAccents(lower);
 
-        return searchResults.filter(item => {
+        return categoryFiltered.filter(item => {
             const p = removeAccents((item.protocolo || '').toLowerCase());
             const n = removeAccents((item.pacienteNome || '').toLowerCase());
             const ec = removeAccents((item.exameCodigo || '').toLowerCase());
@@ -298,7 +317,7 @@ const LaboratorioConferencia = () => {
 
             return p.includes(term) || n.includes(term) || ec.includes(term) || en.includes(term) || cns.includes(term) || cpf.includes(term);
         });
-    }, [searchResults, localSearch]);
+    }, [searchResults, localSearch, activeCategory]);
 
     const groupedProtocols = useMemo(() => {
         const groups = {};
@@ -390,7 +409,14 @@ const LaboratorioConferencia = () => {
         }
     }, [groupedProtocols]);
 
-    const handleSearch = async () => {
+    const handleSearch = async (categoryOverride = null) => {
+        const targetCategory =
+            categoryOverride === LAB_EXAM_CATEGORIES.GERAIS || categoryOverride === LAB_EXAM_CATEGORIES.CITOLOGIA
+                ? categoryOverride
+                : activeCategoryRef.current;
+        const requestId = ++searchRequestIdRef.current;
+        detailRequestIdRef.current += 1;
+
         try {
             setLoading(true);
             setDisplayedCount(PAGE_SIZE);
@@ -400,36 +426,90 @@ const LaboratorioConferencia = () => {
             }
             const data = await laboratorioConferenciaService.buscarExamesParaConferencia({
                 ...searchFilters,
-                dataInicial: searchFilters.date
+                dataInicial: searchFilters.date,
+                categoria: targetCategory,
+                tenantId: currentTenantId
             });
-            setSearchResults(data);
+            if (requestId !== searchRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
+            const validData = (data || []).filter(ex => matchesExamCategory(ex.exameCodigo, targetCategory));
+            validData.totalAttendancesReal = data?.totalAttendancesReal;
+            setSearchResults(validData);
             setSelectedProtocol(null);
             setSelectedExam(null);
             setExamDetails([]);
+            setEditingParam(null);
             setFeedbackMsg(null);
         } catch (error) {
+            if (requestId !== searchRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
             console.error('Erro na busca', error);
             setFeedbackMsg({ type: 'error', text: 'Erro ao buscar exames para conferência.' });
             setTimeout(() => setFeedbackMsg(null), 5000);
         } finally {
-            setLoading(false);
+            if (requestId === searchRequestIdRef.current) {
+                setLoading(false);
+            }
         }
     };
 
+    const applyCategorySwitch = (targetCategory) => {
+        activeCategoryRef.current = targetCategory;
+        setActiveCategory(targetCategory);
+        detailRequestIdRef.current += 1;
+        setDisplayedCount(PAGE_SIZE);
+        queueScrollPosRef.current = 0;
+        if (queueListRef.current) {
+            queueListRef.current.scrollTop = 0;
+        }
+        setSearchResults([]);
+        setSelectedProtocol(null);
+        setSelectedExam(null);
+        setExamDetails([]);
+        setEditingParam(null);
+        setShowReopenModal(false);
+        setFeedbackMsg(null);
+        handleSearch(targetCategory);
+    };
+
+    const handleCategoryTabClick = (targetCategory) => {
+        if (targetCategory === activeCategory || isOperationInProgress) return;
+        if (editingParam) {
+            setPendingAction(() => () => applyCategorySwitch(targetCategory));
+            setShowUnsavedModal(true);
+            return;
+        }
+        applyCategorySwitch(targetCategory);
+    };
+
     const handleSelectExam = async (exam) => {
+        const targetCategory = activeCategoryRef.current;
+        if (!exam || !matchesExamCategory(exam.exameCodigo, targetCategory)) return;
+        const detailReqId = ++detailRequestIdRef.current;
+
         try {
             setSelectedExam(exam);
             setLoadingDetails(true);
             setEditingParam(null);
             const detalhes = await laboratorioConferenciaService.carregarDetalhesResultado(exam.id);
+            if (detailReqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
             setExamDetails(detalhes);
             setFeedbackMsg(null);
         } catch (error) {
+            if (detailReqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
             console.error('Erro ao carregar detalhes', error);
             setFeedbackMsg({ type: 'error', text: 'Erro ao carregar os parâmetros do exame.' });
             setTimeout(() => setFeedbackMsg(null), 3000);
         } finally {
-            setLoadingDetails(false);
+            if (detailReqId === detailRequestIdRef.current) {
+                setLoadingDetails(false);
+            }
         }
     };
 
@@ -454,16 +534,26 @@ const LaboratorioConferencia = () => {
             queueScrollPosRef.current = queueListRef.current.scrollTop;
         }
 
-        setSelectedProtocol(group);
-        if (group.exams && group.exams.length > 0) {
-            handleSelectExam(group.exams[0]);
+        const targetCategory = activeCategoryRef.current;
+        const compatibleExams = (group?.exams || []).filter(ex => matchesExamCategory(ex.exameCodigo, targetCategory));
+        const safeGroup = { ...group, exams: compatibleExams };
+
+        setSelectedProtocol(safeGroup);
+        if (safeGroup.exams.length > 0) {
+            handleSelectExam(safeGroup.exams[0]);
         } else {
             setSelectedExam(null);
             setExamDetails([]);
         }
     };
 
-    const fetchAndOpenProtocol = async (protocol_number) => {
+    const fetchAndOpenProtocol = async (protocol_number, categoryOverride = null) => {
+        const targetCategory =
+            categoryOverride === LAB_EXAM_CATEGORIES.GERAIS || categoryOverride === LAB_EXAM_CATEGORIES.CITOLOGIA
+                ? categoryOverride
+                : activeCategoryRef.current;
+        const navReqId = ++detailRequestIdRef.current;
+
         try {
             setLoading(true);
             if (queueListRef.current) {
@@ -472,18 +562,26 @@ const LaboratorioConferencia = () => {
 
             const data = await laboratorioConferenciaService.buscarExamesParaConferencia({
                 protocol: protocol_number,
-                status: 'TODOS'
+                status: 'TODOS',
+                categoria: targetCategory,
+                tenantId: currentTenantId
             });
 
-            if (!data || data.length === 0) {
-                setFeedbackMsg({ type: 'info', text: 'Atendimento não encontrado ou sem exames para conferência.' });
+            if (navReqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
+
+            const compatibleData = (data || []).filter(ex => matchesExamCategory(ex.exameCodigo, targetCategory));
+
+            if (compatibleData.length === 0) {
+                setFeedbackMsg({ type: 'info', text: 'Atendimento não encontrado ou sem exames para conferência nesta categoria.' });
                 setTimeout(() => setFeedbackMsg(null), 3000);
                 setLoading(false);
                 return;
             }
 
             const grouped = {};
-            data.forEach(ex => {
+            compatibleData.forEach(ex => {
                 if (!grouped[ex.protocolo]) {
                     grouped[ex.protocolo] = {
                         protocolo: ex.protocolo,
@@ -517,8 +615,13 @@ const LaboratorioConferencia = () => {
                     setExamDetails([]);
                 }
             }
-            setLoading(false);
+            if (navReqId === detailRequestIdRef.current) {
+                setLoading(false);
+            }
         } catch (err) {
+            if (navReqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
             console.error('Erro fetchAndOpenProtocol:', err);
             setFeedbackMsg({ type: 'error', text: 'Erro ao buscar o protocolo.' });
             setTimeout(() => setFeedbackMsg(null), 3000);
@@ -527,29 +630,47 @@ const LaboratorioConferencia = () => {
     };
 
     const handleNavigateProtocol = async (direction) => {
-        if (!selectedProtocol || loading || saving || returning) return;
+        if (!selectedProtocol || loading || saving || returning || reopeningResult) return;
+        const targetCategory = activeCategoryRef.current;
+        const navReqId = ++detailRequestIdRef.current;
 
         try {
             setLoading(true);
             const currentPatientCode = selectedProtocol.pacienteCode;
-            const vizinho = await laboratorioConferenciaService.getVizinhoConferencia(currentPatientCode, direction, searchFilters.status);
+            // Navegação sequencial independente do filtro de status e restrita à categoria ativa
+            const vizinho = await laboratorioConferenciaService.getVizinhoConferencia(
+                currentPatientCode,
+                direction,
+                'TODOS',
+                {
+                    categoria: targetCategory,
+                    tenantId: currentTenantId
+                }
+            );
+
+            if (navReqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
 
             if (!vizinho) {
-                setFeedbackMsg({ type: 'info', text: direction === 'prev' ? 'Não há paciente anterior na sequência.' : 'Fim da sequência de pacientes.' });
+                setFeedbackMsg({ type: 'info', text: direction === 'prev' ? 'Não há paciente anterior na sequência desta categoria.' : 'Fim da sequência de pacientes desta categoria.' });
                 setTimeout(() => setFeedbackMsg(null), 3000);
                 setLoading(false);
                 return;
             }
 
             if (editingParam) {
-                setPendingAction(() => () => fetchAndOpenProtocol(vizinho.protocol_number));
+                setPendingAction(() => () => fetchAndOpenProtocol(vizinho.protocol_number, targetCategory));
                 setShowUnsavedModal(true);
                 setLoading(false);
                 return;
             }
 
-            await fetchAndOpenProtocol(vizinho.protocol_number);
+            await fetchAndOpenProtocol(vizinho.protocol_number, targetCategory);
         } catch (error) {
+            if (navReqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
             console.error('Erro ao navegar:', error);
             setFeedbackMsg({ type: 'error', text: 'Erro ao navegar. Tente novamente.' });
             setTimeout(() => setFeedbackMsg(null), 3000);
@@ -572,7 +693,7 @@ const LaboratorioConferencia = () => {
 
     const handleSearchWithCheck = () => {
         if (editingParam) {
-            setPendingAction(() => handleSearch);
+            setPendingAction(() => () => handleSearch());
             setShowUnsavedModal(true);
         } else {
             handleSearch();
@@ -582,6 +703,8 @@ const LaboratorioConferencia = () => {
     const handleSaveParam = async (param) => {
         if (!canWriteLaboratorio(role)) return;
         if (!editingParam || !selectedExam) return;
+        const saveCategory = activeCategoryRef.current;
+        if (!matchesExamCategory(selectedExam.exameCodigo, saveCategory)) return;
         
         if (!param.id) {
             setFeedbackMsg({ type: 'error', text: 'Não foi possível identificar o registro deste resultado.' });
@@ -651,12 +774,14 @@ const LaboratorioConferencia = () => {
             });
             
             await laboratorioResultadosService.salvarResultados(selectedExam.id, itemsToSave);
+            if (activeCategoryRef.current !== saveCategory) return;
             
             setExamDetails(finalDetails);
             setEditingParam(null);
             setFeedbackMsg({ type: 'success', text: 'Valor atualizado com sucesso.' });
             setTimeout(() => setFeedbackMsg(null), 3000);
         } catch (error) {
+            if (activeCategoryRef.current !== saveCategory) return;
             console.error('Erro ao salvar parâmetro', error);
             setFeedbackMsg({ type: 'error', text: 'Não foi possível atualizar o valor.' });
         } finally {
@@ -666,7 +791,9 @@ const LaboratorioConferencia = () => {
 
     const handleConfirmarConferencia = async () => {
         if (!canWriteLaboratorio(role)) return;
-        if (!selectedExam || saving || returning) return;
+        if (!selectedExam || saving || returning || reopeningResult) return;
+        const confirmCategory = activeCategoryRef.current;
+        if (!matchesExamCategory(selectedExam.exameCodigo, confirmCategory)) return;
         
         if (editingParam) {
             setPendingAction(() => handleConfirmarConferencia);
@@ -679,13 +806,17 @@ const LaboratorioConferencia = () => {
         try {
             setSaving(true);
             await laboratorioConferenciaService.confirmarConferencia(confirmedId);
+            if (activeCategoryRef.current !== confirmCategory) return;
             setFeedbackMsg({ type: 'success', text: 'Exame conferido com sucesso.' });
 
             const updatedSearchResults = searchResults.filter(ex => ex.id !== confirmedId);
             setSearchResults(updatedSearchResults);
 
             const remainingExamsInProtocol = updatedSearchResults.filter(
-                ex => ex.protocolo === selectedProtocol?.protocolo && ex.status === 'DIGITADO'
+                ex =>
+                    ex.protocolo === selectedProtocol?.protocolo &&
+                    ex.status === 'DIGITADO' &&
+                    matchesExamCategory(ex.exameCodigo, confirmCategory)
             );
 
             if (remainingExamsInProtocol.length > 0) {
@@ -701,6 +832,7 @@ const LaboratorioConferencia = () => {
                 setFeedbackMsg(null);
             }, 3000);
         } catch (error) {
+            if (activeCategoryRef.current !== confirmCategory) return;
             console.error('[Conferência] Erro ao confirmar exame:', error);
             const errorMsg = error?.message || 'Não foi possível confirmar o exame.';
             setFeedbackMsg({ type: 'error', text: errorMsg });
@@ -742,6 +874,30 @@ const LaboratorioConferencia = () => {
                             <p className="lab-subtitle">Revisão técnica dos resultados antes da liberação do laudo</p>
                         </div>
                     </header>
+
+                    {/* Abas de Separação Operacional */}
+                    <div className="lab-conf-category-tabs" role="tablist" aria-label="Categoria de exames">
+                        <button
+                            type="button"
+                            role="tab"
+                            aria-selected={activeCategory === LAB_EXAM_CATEGORIES.GERAIS}
+                            className={`lab-conf-category-tab ${activeCategory === LAB_EXAM_CATEGORIES.GERAIS ? 'active' : ''}`}
+                            onClick={() => handleCategoryTabClick(LAB_EXAM_CATEGORIES.GERAIS)}
+                            disabled={isOperationInProgress}
+                        >
+                            Exames gerais
+                        </button>
+                        <button
+                            type="button"
+                            role="tab"
+                            aria-selected={activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA}
+                            className={`lab-conf-category-tab ${activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA ? 'active' : ''}`}
+                            onClick={() => handleCategoryTabClick(LAB_EXAM_CATEGORIES.CITOLOGIA)}
+                            disabled={isOperationInProgress}
+                        >
+                            Citologia
+                        </button>
+                    </div>
 
                     {/* Filtros da Fila - Padrão Resultados */}
                     <div className="lab-filters-card lab-conf-filters-card">
@@ -816,7 +972,7 @@ const LaboratorioConferencia = () => {
                                 <button 
                                     className="lab-btn lab-btn-primary" 
                                     style={{ width: '100%', justifyContent: 'center' }}
-                                    onClick={handleSearchWithCheck} 
+                                    onClick={() => handleSearchWithCheck()} 
                                     disabled={loading}
                                 >
                                     {loading ? <Loader2 className="animate-spin" size={16} /> : <Search size={16} />}
@@ -835,14 +991,21 @@ const LaboratorioConferencia = () => {
                                      searchFilters.status === 'LIBERADO' ? 'Atendimentos Liberados' : 
                                      'Todos os Atendimentos'}
                                 </h3>
-                                <span className="lab-conf-queue-count-badge">
-                                    {searchResults.totalAttendancesReal ? searchResults.totalAttendancesReal : groupedProtocols.length} {((searchResults.totalAttendancesReal || groupedProtocols.length) === 1) ? 'atendimento' : 'atendimentos'} • {filteredResults.length} {filteredResults.length === 1 ? (searchFilters.status === 'DIGITADO' ? 'exame pendente' : searchFilters.status === 'LIBERADO' ? 'exame liberado' : 'exame') : (searchFilters.status === 'DIGITADO' ? 'exames pendentes' : searchFilters.status === 'LIBERADO' ? 'exames liberados' : 'exames')}
-                                    {groupedProtocols.length > 0 && (
-                                        <span className="lab-conf-queue-loaded-tag">
-                                            ({displayedProtocols.length} carregados)
+                                {(() => {
+                                    const totalAttendancesDisplay = localSearch.trim()
+                                        ? groupedProtocols.length
+                                        : (searchResults.totalAttendancesReal ?? groupedProtocols.length);
+                                    return (
+                                        <span className="lab-conf-queue-count-badge">
+                                            {totalAttendancesDisplay} {totalAttendancesDisplay === 1 ? 'atendimento' : 'atendimentos'} • {filteredResults.length} {filteredResults.length === 1 ? (searchFilters.status === 'DIGITADO' ? 'exame pendente' : searchFilters.status === 'LIBERADO' ? 'exame liberado' : 'exame') : (searchFilters.status === 'DIGITADO' ? 'exames pendentes' : searchFilters.status === 'LIBERADO' ? 'exames liberados' : 'exames')}
+                                            {groupedProtocols.length > 0 && (
+                                                <span className="lab-conf-queue-loaded-tag">
+                                                    ({displayedProtocols.length} carregados)
+                                                </span>
+                                            )}
                                         </span>
-                                    )}
-                                </span>
+                                    );
+                                })()}
                             </div>
 
                             <div className="lab-conf-queue-search-box">
