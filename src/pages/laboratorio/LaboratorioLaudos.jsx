@@ -13,7 +13,9 @@ import './LaboratorioLaudos.css';
 import { laboratorioLaudosService } from '../../services/api/laboratorioLaudos.service';
 import { ATTENDANCE_ORIGINS, formatAttendanceOrigin, parseHemoNumber, formatHemoResultValue, formatHemoReferenceText, resolveHemoReference, expandHemogramaMorphologyAbbreviations, formatDateTimeRecife, formatDateOnlyBR, formatTimeOnly, normalizeString, POSTOS_UNIDADES_ORDENADOS, TODAS_ORIGENS } from '../../utils/laboratorioHelpers';
 import {
+    LAB_EXAM_CATEGORIES,
     isCitologiaExam,
+    matchesExamCategory,
     buildCitologiaReportData,
     paginateCitologiaBlockHeights
 } from '../../utils/citologiaHelpers';
@@ -967,23 +969,6 @@ const LaudoCitologia = ({
                     )}
                     <div className={`laudo-citologia-field-text${block.isEmpty ? ' is-empty' : ''}`}>
                         {block.isEmpty ? '---' : (block.text === '' ? '\u00A0' : block.text)}
-                    </div>
-                </div>
-            );
-        }
-
-        if (block.kind === 'general_observation') {
-            return (
-                <div
-                    key={block.key}
-                    className={`laudo-citologia-obs-block${block.isFirstOfField ? ' is-field-start' : ' is-field-continuation'}${block.isLastOfField ? ' is-field-end' : ''}`}
-                    data-cit-block-index={absoluteIndex}
-                >
-                    {block.isFirstOfField && block.label && (
-                        <div className="laudo-citologia-field-title">{block.label}:</div>
-                    )}
-                    <div className="laudo-citologia-field-text">
-                        {block.text === '' ? '\u00A0' : block.text}
                     </div>
                 </div>
             );
@@ -2235,6 +2220,13 @@ const LaudoA4Page = ({ pageExamData, pageNumber, patientCode, selectedProtocol, 
 const LaboratorioLaudos = () => {
     const { tenantLink, isSuperAdmin } = useAuth();
     const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
+    const currentTenantId = tenantLink?.tenant_id || tenantLink?.id || null;
+
+    const [activeCategory, setActiveCategory] = useState(LAB_EXAM_CATEGORIES.GERAIS);
+    const activeCategoryRef = useRef(LAB_EXAM_CATEGORIES.GERAIS);
+    const searchRequestIdRef = useRef(0);
+    const detailRequestIdRef = useRef(0);
+    const completePreviewRequestIdRef = useRef(0);
 
     const [searchFilters, setSearchFilters] = useState({
         date: '',
@@ -2384,6 +2376,7 @@ const LaboratorioLaudos = () => {
         const statusFilter = searchFilters.status;
 
         (filteredResults || []).forEach(ex => {
+            if (!matchesExamCategory(getExamCode(ex), activeCategory)) return;
             if (!groups[ex.protocolo]) {
                 groups[ex.protocolo] = {
                     attendance_id: ex.attendance_id || ex.attendanceId || null,
@@ -2468,26 +2461,30 @@ const LaboratorioLaudos = () => {
         });
         
         return protocolsArray;
-    }, [filteredResults, searchFilters.status]);
+    }, [filteredResults, searchFilters.status, activeCategory]);
 
-    // Reinicializar seleção sempre que o atendimento selecionado mudar
+    // Reinicializar seleção sempre que o atendimento selecionado ou a categoria mudar
     useEffect(() => {
         if (!selectedProtocol) {
             setSelectedExamIds(new Set());
             return;
         }
-        // Pré-selecionar exames imprimíveis (printsOnReport = true)
+        // Pré-selecionar exames imprimíveis (printsOnReport = true) estritamente da categoria ativa
         const printable = new Set(
             selectedProtocol.exams
-                .filter(ex => ex.printsOnReport !== false)
+                .filter(ex => ex.printsOnReport !== false && matchesExamCategory(getExamCode(ex), activeCategory))
                 .map(ex => ex.id)
         );
         setSelectedExamIds(printable);
-    }, [selectedProtocol?.protocolo]); // depende apenas do protocolo, não de selectedProtocol inteiro
+    }, [selectedProtocol?.protocolo, activeCategory]); // depende do protocolo e da categoria ativa
 
     // Lista completa de todos os exames do atendimento para visualização dos chips e status
     const [attendanceAllExams, setAttendanceAllExams] = useState([]);
     const attendanceAllExamsCacheRef = useRef({});
+
+    const getAttendanceExamsCacheKey = useCallback((protoKey, category = activeCategoryRef.current) => {
+        return `${currentTenantId || 'default'}:${category}:${protoKey}`;
+    }, [currentTenantId]);
 
     useEffect(() => {
         if (!selectedProtocol) {
@@ -2495,39 +2492,48 @@ const LaboratorioLaudos = () => {
             return;
         }
 
+        const targetCategory = activeCategory;
         const protoKey = selectedProtocol.protocolo;
-        if (attendanceAllExamsCacheRef.current[protoKey]) {
-            setAttendanceAllExams(attendanceAllExamsCacheRef.current[protoKey]);
+        const cacheKey = getAttendanceExamsCacheKey(protoKey, targetCategory);
+        if (attendanceAllExamsCacheRef.current[cacheKey]) {
+            setAttendanceAllExams(attendanceAllExamsCacheRef.current[cacheKey]);
             return;
         }
 
         let isCancelled = false;
-        laboratorioLaudosService.carregarExamesDoAtendimento(selectedProtocol.attendance_id, selectedProtocol.protocolo)
+        laboratorioLaudosService.carregarExamesDoAtendimento(
+            selectedProtocol.attendance_id,
+            selectedProtocol.protocolo,
+            { categoria: targetCategory }
+        )
             .then(exams => {
-                if (isCancelled) return;
-                attendanceAllExamsCacheRef.current[protoKey] = exams;
-                setAttendanceAllExams(exams);
+                if (isCancelled || activeCategoryRef.current !== targetCategory) return;
+                const filteredExams = (exams || []).filter(ex => matchesExamCategory(getExamCode(ex), targetCategory));
+                attendanceAllExamsCacheRef.current[cacheKey] = filteredExams;
+                setAttendanceAllExams(filteredExams);
             })
             .catch(err => {
                 console.error('Erro ao carregar todos os exames do atendimento:', err);
-                if (!isCancelled) setAttendanceAllExams([]);
+                if (!isCancelled && activeCategoryRef.current === targetCategory) setAttendanceAllExams([]);
             });
 
         return () => {
             isCancelled = true;
         };
-    }, [selectedProtocol?.protocolo, selectedProtocol?.attendance_id]);
+    }, [selectedProtocol?.protocolo, selectedProtocol?.attendance_id, activeCategory, getAttendanceExamsCacheKey]);
 
     const displayExams = useMemo(() => {
         if (attendanceAllExams && attendanceAllExams.length > 0) {
-            return attendanceAllExams;
+            return attendanceAllExams.filter(ex => matchesExamCategory(getExamCode(ex), activeCategory));
         }
-        return (selectedProtocol?.exams || []).map(ex => ({
-            ...ex,
-            isLiberado: ex.status === 'LIBERADO',
-            isPendente: ex.status !== 'LIBERADO'
-        }));
-    }, [attendanceAllExams, selectedProtocol?.exams]);
+        return (selectedProtocol?.exams || [])
+            .filter(ex => matchesExamCategory(getExamCode(ex), activeCategory))
+            .map(ex => ({
+                ...ex,
+                isLiberado: ex.status === 'LIBERADO',
+                isPendente: ex.status !== 'LIBERADO'
+            }));
+    }, [attendanceAllExams, selectedProtocol?.exams, activeCategory]);
 
     const liberadosCount = useMemo(() => {
         return displayExams.filter(e => e.isLiberado || e.status === 'LIBERADO').length;
@@ -2549,7 +2555,7 @@ const LaboratorioLaudos = () => {
         setCompleteExamDataById({});
         setLoadingCompletePreview(false);
         setPreviewMode('individual');
-    }, [selectedProtocol?.protocolo]);
+    }, [selectedProtocol?.protocolo, activeCategory]);
 
     useEffect(() => {
         if (groupedProtocols.length > 0 && selectedProtocol === null) {
@@ -2713,19 +2719,29 @@ const LaboratorioLaudos = () => {
         return () => window.removeEventListener('keydown', handleGlobalKeyDown);
     }, [groupedProtocols, selectedProtocol, selectedExam, selectedExamIds, drawerOpen, generatingPdf]);
 
+    const isOperationInProgress = generatingPdf || isPrinting || isBatchDownloading || saving;
+
     const loadMore = useCallback(async () => {
         if (isLoadingMore || !hasMore || loading) return;
+        const targetCategory = activeCategoryRef.current;
+        const requestId = searchRequestIdRef.current;
         try {
             setIsLoadingMore(true);
             const nextPage = page + 1;
             const { data, hasMore: more } = await laboratorioLaudosService.buscarLaudos({
                 ...activeFilters,
-                page: nextPage
+                page: nextPage,
+                categoria: targetCategory,
+                tenantId: currentTenantId
             });
+            if (requestId !== searchRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
+            const validData = (data || []).filter(r => matchesExamCategory(getExamCode(r), targetCategory));
             setSearchResults(prev => {
                 const safePrev = prev || [];
                 const existingIds = new Set(safePrev.map(r => r.id));
-                const newItems = (data || []).filter(r => !existingIds.has(r.id));
+                const newItems = validData.filter(r => !existingIds.has(r.id));
                 return [...safePrev, ...newItems];
             });
             setPage(nextPage);
@@ -2733,9 +2749,11 @@ const LaboratorioLaudos = () => {
         } catch (error) {
             console.error('Erro ao carregar mais', error);
         } finally {
-            setIsLoadingMore(false);
+            if (requestId === searchRequestIdRef.current && activeCategoryRef.current === targetCategory) {
+                setIsLoadingMore(false);
+            }
         }
-    }, [isLoadingMore, hasMore, loading, page, activeFilters]);
+    }, [isLoadingMore, hasMore, loading, page, activeFilters, currentTenantId]);
 
     useEffect(() => {
         const observer = new IntersectionObserver(
@@ -2759,33 +2777,86 @@ const LaboratorioLaudos = () => {
         setSelectedBatchExams(new Set());
     }, [searchFilters]);
 
-    const handleSearch = async () => {
+    const handleSearch = async (categoryOverride = null) => {
+        const targetCategory =
+            categoryOverride === LAB_EXAM_CATEGORIES.GERAIS || categoryOverride === LAB_EXAM_CATEGORIES.CITOLOGIA
+                ? categoryOverride
+                : activeCategoryRef.current;
+        const requestId = ++searchRequestIdRef.current;
+        detailRequestIdRef.current += 1;
+        completePreviewRequestIdRef.current += 1;
+
         try {
             setLoading(true);
+            setIsLoadingMore(false);
             setPage(0);
             setHasMore(true);
             setActiveFilters(searchFilters);
             setSelectedBatchExams(new Set());
+            setSelectedProtocol(null);
+            setSelectedExam(null);
+            setExamDetails([]);
+            setAttendanceAllExams([]);
+            setSelectedExamIds(new Set());
+            setDrawerOpen(false);
+            setPreviewMode('individual');
+            setPaginationPlan([]);
+            setPaginationStatus('idle');
+            setPaginationMetrics(null);
+            setIsRenderedPaginationValidated(false);
+            setCompleteExamDataById({});
+            setLoadingCompletePreview(false);
+            setLoadingDetails(false);
+            setKeyboardSelectedIndex(-1);
             attendanceAllExamsCacheRef.current = {};
+            completeExamDataCacheRef.current = {};
+
             const { data, hasMore: more } = await laboratorioLaudosService.buscarLaudos({
                 ...searchFilters,
-                page: 0
+                page: 0,
+                categoria: targetCategory,
+                tenantId: currentTenantId
             });
-            setSearchResults(data || []);
+            if (requestId !== searchRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
+            const validData = (data || []).filter(r => matchesExamCategory(getExamCode(r), targetCategory));
+            setSearchResults(validData);
             setHasMore(more);
             setSelectedExam(null);
             setExamDetails([]);
             setFeedbackMsg(null);
         } catch (error) {
+            if (requestId !== searchRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
             console.error('Erro na busca', error);
             setFeedbackMsg({ type: 'error', text: 'Erro ao buscar laudos. Verifique os filtros e tente novamente.' });
             setTimeout(() => setFeedbackMsg(null), 5000);
         } finally {
-            setLoading(false);
+            if (requestId === searchRequestIdRef.current) {
+                setLoading(false);
+            }
         }
     };
 
+    const handleCategoryTabClick = (targetCategory) => {
+        if (targetCategory === activeCategory) return;
+        if (isOperationInProgress) return;
+
+        activeCategoryRef.current = targetCategory;
+        setActiveCategory(targetCategory);
+        setSearchResults([]);
+        handleSearch(targetCategory);
+    };
+
     const handleSelectExam = async (exam) => {
+        const targetCategory = activeCategoryRef.current;
+        if (!exam || !matchesExamCategory(getExamCode(exam), targetCategory)) return;
+
+        const detailReqId = ++detailRequestIdRef.current;
+        completePreviewRequestIdRef.current += 1;
+
         setPreviewMode('individual');
         setPaginationPlan([]);
         setPaginationStatus('idle');
@@ -2796,20 +2867,30 @@ const LaboratorioLaudos = () => {
             setSelectedExam(exam);
             setLoadingDetails(true);
             const detalhes = await laboratorioLaudosService.carregarDetalhesLaudo(exam.id);
+            if (detailReqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
             setExamDetails(detalhes);
             setFeedbackMsg(null);
         } catch (error) {
+            if (detailReqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
             console.error('Erro ao carregar detalhes', error);
             setFeedbackMsg({ type: 'error', text: 'Erro ao carregar os parâmetros do laudo.' });
             setTimeout(() => setFeedbackMsg(null), 3000);
         } finally {
-            setLoadingDetails(false);
+            if (detailReqId === detailRequestIdRef.current) {
+                setLoadingDetails(false);
+            }
         }
     };
 
     const handleLiberar = async () => {
         if (!canWriteLaboratorio(role)) return;
         if (!selectedExam || saving) return;
+        const liberarCategory = activeCategoryRef.current;
+        if (!matchesExamCategory(getExamCode(selectedExam), liberarCategory)) return;
         
         try {
             setSaving(true);
@@ -2836,11 +2917,18 @@ const LaboratorioLaudos = () => {
             }
 
             if (selectedProtocol?.protocolo) {
-                delete attendanceAllExamsCacheRef.current[selectedProtocol.protocolo];
-                laboratorioLaudosService.carregarExamesDoAtendimento(selectedProtocol.attendance_id, selectedProtocol.protocolo)
+                const cacheKey = getAttendanceExamsCacheKey(selectedProtocol.protocolo, liberarCategory);
+                delete attendanceAllExamsCacheRef.current[cacheKey];
+                laboratorioLaudosService.carregarExamesDoAtendimento(
+                    selectedProtocol.attendance_id,
+                    selectedProtocol.protocolo,
+                    { categoria: liberarCategory }
+                )
                     .then(exams => {
-                        attendanceAllExamsCacheRef.current[selectedProtocol.protocolo] = exams;
-                        setAttendanceAllExams(exams);
+                        if (activeCategoryRef.current !== liberarCategory) return;
+                        const filteredExams = (exams || []).filter(ex => matchesExamCategory(getExamCode(ex), liberarCategory));
+                        attendanceAllExamsCacheRef.current[cacheKey] = filteredExams;
+                        setAttendanceAllExams(filteredExams);
                     })
                     .catch(() => {});
             }
@@ -2859,14 +2947,17 @@ const LaboratorioLaudos = () => {
     };
 
 
-    // Array derivado ordenado para o compositor de impressão (etapa futura)
+    // Array derivado ordenado para o compositor de impressão (estritamente da categoria ativa)
     const selectedExamsForReport = useMemo(() => {
         if (!selectedProtocol) return [];
         return selectedProtocol.exams.filter(
-            ex => ex.printsOnReport !== false && selectedExamIds.has(ex.id)
+            ex =>
+                ex.printsOnReport !== false &&
+                selectedExamIds.has(ex.id) &&
+                matchesExamCategory(getExamCode(ex), activeCategory)
         );
         // já estão ordenados pela ordenação aplicada no groupedProtocols
-    }, [selectedProtocol, selectedExamIds]);
+    }, [selectedProtocol, selectedExamIds, activeCategory]);
 
     const completePreviewExamData = useMemo(() => {
         return selectedExamsForReport
@@ -3443,6 +3534,15 @@ const LaboratorioLaudos = () => {
             return;
         }
 
+        const targetCategory = activeCategoryRef.current;
+        const hasIncompatibleExam = selectedExamsForReport.some(
+            exam => !matchesExamCategory(getExamCode(exam), targetCategory)
+        );
+        if (hasIncompatibleExam) {
+            return;
+        }
+        const previewReqId = ++completePreviewRequestIdRef.current;
+
         const getResultId = exam =>
             exam?.id ??
             exam?.result_id ??
@@ -3511,6 +3611,10 @@ const LaboratorioLaudos = () => {
                 })
             );
 
+            if (previewReqId !== completePreviewRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
+
             const loadedData = Object.fromEntries(loadedEntries);
 
             completeExamDataCacheRef.current = {
@@ -3524,6 +3628,9 @@ const LaboratorioLaudos = () => {
 
             setPreviewMode('complete');
         } catch (error) {
+            if (previewReqId !== completePreviewRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
             console.error(
                 'Erro ao preparar os dados da Prévia completa:',
                 error
@@ -3540,7 +3647,9 @@ const LaboratorioLaudos = () => {
                 setFeedbackMsg(null);
             }, 5000);
         } finally {
-            setLoadingCompletePreview(false);
+            if (previewReqId === completePreviewRequestIdRef.current) {
+                setLoadingCompletePreview(false);
+            }
         }
     };
 
@@ -3720,7 +3829,7 @@ const LaboratorioLaudos = () => {
         if (!selectedProtocol) return;
         const printable = new Set(
             selectedProtocol.exams
-                .filter(ex => ex.printsOnReport !== false)
+                .filter(ex => ex.printsOnReport !== false && matchesExamCategory(getExamCode(ex), activeCategory))
                 .map(ex => ex.id)
         );
         setSelectedExamIds(printable);
@@ -3764,6 +3873,21 @@ const LaboratorioLaudos = () => {
 
     const handleDownloadCompletePreviewPdf =
         async (returnBlob = false) => {
+            const targetCategory = activeCategoryRef.current;
+            const validCompleteExams = selectedExamsForReport.filter(ex =>
+                matchesExamCategory(getExamCode(ex), targetCategory)
+            );
+            if (
+                validCompleteExams.length === 0 ||
+                validCompleteExams.length !== selectedExamsForReport.length
+            ) {
+                setFeedbackMsg({
+                    type: 'warning',
+                    text: 'A seleção atual não corresponde à aba ativa.'
+                });
+                return;
+            }
+
             if (!canDownloadCompletePreview && !returnBlob) {
                 setFeedbackMsg({
                     type: 'warning',
@@ -3990,7 +4114,7 @@ const LaboratorioLaudos = () => {
                 }
 
                 pdf.save(fileName);
-                handleActionSuccess('DOWNLOAD');
+                handleActionSuccess('DOWNLOAD', validCompleteExams.map(ex => ex.id));
             } catch (error) {
                 console.error(
                     'Erro ao gerar PDF da Prévia completa:',
@@ -4006,15 +4130,31 @@ const LaboratorioLaudos = () => {
             }
         };
 
-    const handleActionSuccess = async (action) => {
-        const ids = Array.from(selectedExamIds);
+    const handleActionSuccess = async (action, explicitExamIds = null) => {
+        const targetCategory = activeCategoryRef.current;
+        const validCategoryExamIds = new Set();
+
+        (selectedProtocol?.exams || []).forEach(ex => {
+            if (matchesExamCategory(getExamCode(ex), targetCategory)) {
+                validCategoryExamIds.add(ex.id);
+            }
+        });
+        if (selectedExam && matchesExamCategory(getExamCode(selectedExam), targetCategory)) {
+            validCategoryExamIds.add(selectedExam.id);
+        }
+
+        const candidateIds = Array.isArray(explicitExamIds)
+            ? explicitExamIds
+            : Array.from(selectedExamIds);
+        const ids = Array.from(new Set(candidateIds.filter(id => validCategoryExamIds.has(id))));
         if (ids.length === 0) return;
         
         try {
             await laboratorioLaudosService.registrarAcaoLaudos(ids, action);
+            if (activeCategoryRef.current !== targetCategory) return;
             const now = new Date().toISOString();
             
-            setLaudos(prev => prev.map(laudo => {
+            setSearchResults(prev => prev.map(laudo => {
                 if (ids.includes(laudo.id)) {
                     return {
                         ...laudo,
@@ -4037,10 +4177,11 @@ const LaboratorioLaudos = () => {
         }
     };
 
-    const handleActionSuccessBatch = async (ids, action) => {
-        if (ids.length === 0) return;
+    const handleActionSuccessBatch = async (ids, action, expectedCategory = activeCategoryRef.current) => {
+        if (!ids || ids.length === 0) return;
         try {
             await laboratorioLaudosService.registrarAcaoLaudos(ids, action);
+            if (activeCategoryRef.current !== expectedCategory) return;
             const now = new Date().toISOString();
             setSearchResults(prev => prev.map(laudo => {
                 if (ids.includes(laudo.id)) {
@@ -4060,7 +4201,9 @@ const LaboratorioLaudos = () => {
             await handleDownloadCompletePreviewPdf();
             return;
         }
+        const targetCategory = activeCategoryRef.current;
         if (!laudoRef.current || !selectedExam) return;
+        if (!matchesExamCategory(getExamCode(selectedExam), targetCategory)) return;
         
         try {
             setGeneratingPdf(true);
@@ -4163,7 +4306,7 @@ const LaboratorioLaudos = () => {
                     // handled above
                 }
             }).save();
-            handleActionSuccess('DOWNLOAD');
+            handleActionSuccess('DOWNLOAD', [selectedExam.id]);
         } catch (error) {
             console.error('Erro ao gerar PDF:', error);
             setFeedbackMsg({ type: 'error', text: 'Erro ao gerar PDF. Tente novamente.' });
@@ -4174,7 +4317,8 @@ const LaboratorioLaudos = () => {
         }
     };
     const handleBatchDownload = async () => {
-        if (selectedBatchExams.size === 0) return;
+        if (selectedBatchExams.size === 0 || isBatchDownloading) return;
+        const batchCategory = activeCategoryRef.current;
         setIsBatchDownloading(true);
         setBatchProgress({ current: 0, total: selectedBatchExams.size });
 
@@ -4191,7 +4335,11 @@ const LaboratorioLaudos = () => {
                 currentIndex++;
                 setBatchProgress({ current: currentIndex, total: selectedBatchExams.size });
 
-                const releasedExams = (group.exams || []).filter(ex => String(ex.status || '').trim().toUpperCase() === 'LIBERADO');
+                const releasedExams = (group.exams || []).filter(
+                    ex =>
+                        String(ex.status || '').trim().toUpperCase() === 'LIBERADO' &&
+                        matchesExamCategory(getExamCode(ex), batchCategory)
+                );
                 if (releasedExams.length === 0) continue;
 
                 try {
@@ -4307,7 +4455,7 @@ const LaboratorioLaudos = () => {
                     zip.file(pdfFileName, blob);
                     
                     try {
-                        await handleActionSuccessBatch(releasedExams.map(ex => ex.id), 'DOWNLOAD');
+                        await handleActionSuccessBatch(releasedExams.map(ex => ex.id), 'DOWNLOAD', batchCategory);
                         successCount++;
                     } catch (e) {
                         console.error('Erro ao atualizar status de download', e);
@@ -4406,12 +4554,36 @@ const LaboratorioLaudos = () => {
                             {feedbackMsg.text}
                         </div>
                     )}
-                    <button className="lab-btn lab-btn-outline" onClick={handleSearch} disabled={loading}>
+                    <button className="lab-btn lab-btn-outline" onClick={() => handleSearch()} disabled={loading}>
                         {loading ? <Loader2 size={16} className="spin" /> : <RefreshCw size={16} />} 
                         Atualizar lista
                     </button>
                 </div>
             </header>
+
+            {/* Abas de Separação Operacional */}
+            <div className="lab-laudos-category-tabs no-print" role="tablist" aria-label="Categoria de exames">
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeCategory === LAB_EXAM_CATEGORIES.GERAIS}
+                    className={`lab-laudos-category-tab ${activeCategory === LAB_EXAM_CATEGORIES.GERAIS ? 'active' : ''}`}
+                    onClick={() => handleCategoryTabClick(LAB_EXAM_CATEGORIES.GERAIS)}
+                    disabled={isOperationInProgress}
+                >
+                    Exames gerais
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA}
+                    className={`lab-laudos-category-tab ${activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA ? 'active' : ''}`}
+                    onClick={() => handleCategoryTabClick(LAB_EXAM_CATEGORIES.CITOLOGIA)}
+                    disabled={isOperationInProgress}
+                >
+                    Citologia
+                </button>
+            </div>
 
             {/* Filtros */}
             <div className={`lab-card lab-filters-card ${selectedExam ? 'compact' : ''}`}>
@@ -4429,7 +4601,7 @@ const LaboratorioLaudos = () => {
                         <label>Paciente</label>
                         <input 
                             type="text" 
-                            placeholder="Nome do paciente..."
+                            placeholder="Nome, CPF ou RG..."
                             value={searchFilters.patient}
                             onChange={(e) => setSearchFilters({...searchFilters, patient: e.target.value})}
                             onKeyDown={handleFilterKeyDown}
@@ -4577,7 +4749,7 @@ const LaboratorioLaudos = () => {
                     </div>
                     <div className="lab-filter-item lab-filter-group lab-filter-actions">
                         <label className="filter-label-spacer" aria-hidden="true">Ação</label>
-                        <button className="lab-btn lab-btn-primary" onClick={handleSearch} disabled={loading} style={{ width: '100%', boxSizing: 'border-box', whiteSpace: 'nowrap' }}>
+                        <button className="lab-btn lab-btn-primary" onClick={() => handleSearch()} disabled={loading} style={{ width: '100%', boxSizing: 'border-box', whiteSpace: 'nowrap' }}>
                             {loading ? <Loader2 size={16} className="spin" /> : <Search size={16} />}
                             Buscar
                         </button>
@@ -4908,17 +5080,35 @@ const LaboratorioLaudos = () => {
                                                     className="laudos-action-btn laudos-action-btn-icon"
                                                     onClick={() => {
                                                         if (isPrinting) return;
-                                                        if (
-                                                            previewMode === 'complete' &&
-                                                            !canPrintCompletePreview
-                                                        ) {
-                                                            return;
+                                                        const targetCategory = activeCategoryRef.current;
+                                                        let printedIds = [];
+
+                                                        if (previewMode === 'complete') {
+                                                            if (!canPrintCompletePreview) return;
+                                                            const validComplete = selectedExamsForReport.filter(ex =>
+                                                                matchesExamCategory(getExamCode(ex), targetCategory)
+                                                            );
+                                                            if (
+                                                                validComplete.length === 0 ||
+                                                                validComplete.length !== selectedExamsForReport.length
+                                                            ) {
+                                                                return;
+                                                            }
+                                                            printedIds = validComplete.map(ex => ex.id);
+                                                        } else {
+                                                            if (
+                                                                !selectedExam ||
+                                                                !matchesExamCategory(getExamCode(selectedExam), targetCategory)
+                                                            ) {
+                                                                return;
+                                                            }
+                                                            printedIds = [selectedExam.id];
                                                         }
                                                     
                                                         setIsPrinting(true);
                                                         try {
                                                             window.print();
-                                                            handleActionSuccess('PRINT');
+                                                            handleActionSuccess('PRINT', printedIds);
                                                         } finally {
                                                             setTimeout(() => {
                                                                 setIsPrinting(false);

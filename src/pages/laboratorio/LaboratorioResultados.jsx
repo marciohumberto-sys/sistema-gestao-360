@@ -28,6 +28,7 @@ import {
     normalizeUriFormValuesBeforeSave
 } from '../../utils/uriHelpers';
 import {
+    LAB_EXAM_CATEGORIES,
     isCitologiaExam,
     isCitologiaShortParam,
     isCitologiaMultilineParam,
@@ -335,6 +336,10 @@ const LaboratorioResultados = () => {
         sector: '',
         attendance_origin: ''
     });
+    const [activeCategory, setActiveCategory] = useState(LAB_EXAM_CATEGORIES.GERAIS);
+    const activeCategoryRef = useRef(LAB_EXAM_CATEGORIES.GERAIS);
+    const searchRequestIdRef = useRef(0);
+    const detailRequestIdRef = useRef(0);
     const activeSearchFiltersRef = useRef(searchFilters);
     const [searchResults, setSearchResults] = useState(null);
     const [selectedAttendance, setSelectedAttendance] = useState(null);
@@ -397,7 +402,9 @@ const LaboratorioResultados = () => {
         }
     };
 
-    const executeSearch = async ({ overrideDate, keepSelectedAttendance = false, filtersOverride = null } = {}) => {
+    const executeSearch = async ({ overrideDate, keepSelectedAttendance = false, filtersOverride = null, categoryOverride = null } = {}) => {
+        const requestId = ++searchRequestIdRef.current;
+        const targetCategory = categoryOverride || activeCategoryRef.current;
         try {
             setLoadingSearch(true);
             setLoadMoreError(null);
@@ -413,7 +420,9 @@ const LaboratorioResultados = () => {
                 paciente: activeFilters.patient,
                 patient_code: activeFilters.patient_code ? activeFilters.patient_code.trim() : undefined,
                 status: activeFilters.status,
-                attendance_origin: activeFilters.attendance_origin
+                attendance_origin: activeFilters.attendance_origin,
+                categoria: targetCategory,
+                tenantId: currentTenantId || null
             };
 
             activeSearchFiltersRef.current = filtros;
@@ -425,6 +434,10 @@ const LaboratorioResultados = () => {
                 cursor: 0,
                 limit: 20
             });
+
+            if (requestId !== searchRequestIdRef.current || targetCategory !== activeCategoryRef.current) {
+                return null;
+            }
 
             const items = result?.items || [];
             setSearchResults(items);
@@ -440,14 +453,17 @@ const LaboratorioResultados = () => {
 
             return result;
         } catch (error) {
+            if (requestId !== searchRequestIdRef.current) return null;
             console.error("Erro ao buscar atendimentos", error);
             setFeedbackMsg({ type: 'error', text: 'Não foi possível buscar os atendimentos. Tente novamente.' });
             setTimeout(() => setFeedbackMsg(null), 3000);
             setSearchResults([]);
             setHasMore(false);
         } finally {
-            setLoadingSearch(false);
-            setLoading(false);
+            if (requestId === searchRequestIdRef.current) {
+                setLoadingSearch(false);
+                setLoading(false);
+            }
         }
     };
 
@@ -461,6 +477,9 @@ const LaboratorioResultados = () => {
         if (loadingSearch || loadingMore || !hasMore || loadMoreError) return;
         if (!searchResults || searchResults.length === 0) return;
 
+        const requestId = searchRequestIdRef.current;
+        const targetCategory = activeCategoryRef.current;
+
         try {
             setLoadingMore(true);
             setLoadMoreError(null);
@@ -470,7 +489,9 @@ const LaboratorioResultados = () => {
                 paciente: searchFilters.patient,
                 patient_code: searchFilters.patient_code ? searchFilters.patient_code.trim() : undefined,
                 status: searchFilters.status,
-                attendance_origin: searchFilters.attendance_origin
+                attendance_origin: searchFilters.attendance_origin,
+                categoria: targetCategory,
+                tenantId: currentTenantId || null
             };
 
             const result = await laboratorioResultadosService.buscarAtendimentosProgressivos({
@@ -478,6 +499,10 @@ const LaboratorioResultados = () => {
                 cursor: nextCursor,
                 limit: 20
             });
+
+            if (requestId !== searchRequestIdRef.current || targetCategory !== activeCategoryRef.current) {
+                return;
+            }
 
             const newItems = result?.items || [];
             setSearchResults(prev => {
@@ -490,10 +515,13 @@ const LaboratorioResultados = () => {
             setNextCursor(result?.nextCursor || 0);
             setHasMore(!!result?.hasMore);
         } catch (error) {
+            if (requestId !== searchRequestIdRef.current) return;
             console.error("Erro ao carregar mais atendimentos:", error);
             setLoadMoreError('Não foi possível carregar mais atendimentos.');
         } finally {
-            setLoadingMore(false);
+            if (requestId === searchRequestIdRef.current) {
+                setLoadingMore(false);
+            }
         }
     };
 
@@ -543,13 +571,17 @@ const LaboratorioResultados = () => {
         const loadDadosPromise = carregarDados(att.protocol_number);
 
         if (hadSpecificPatientFilter) {
+            const expandedCategory = activeCategoryRef.current;
+            const expandedSearchReqId = searchRequestIdRef.current;
             try {
                 const filtrosAmpliados = {
                     dataInicial: searchFilters.date,
                     paciente: '',
                     patient_code: undefined,
                     status: searchFilters.status,
-                    attendance_origin: searchFilters.attendance_origin
+                    attendance_origin: searchFilters.attendance_origin,
+                    categoria: expandedCategory,
+                    tenantId: currentTenantId || null
                 };
 
                 // Removemos o selectedAttendance temporariamente para mostrar o loading caso demore
@@ -567,6 +599,10 @@ const LaboratorioResultados = () => {
                         limit: 50
                     });
 
+                    if (expandedCategory !== activeCategoryRef.current || expandedSearchReqId !== searchRequestIdRef.current) {
+                        return;
+                    }
+
                     if (res?.items && res.items.length > 0) {
                         accumulatedItems = [...accumulatedItems, ...res.items];
                         currentCursor = res.nextCursor || 0;
@@ -578,6 +614,10 @@ const LaboratorioResultados = () => {
                         hasMoreItems = false;
                     }
                     pagesLoaded++;
+                }
+
+                if (expandedCategory !== activeCategoryRef.current || expandedSearchReqId !== searchRequestIdRef.current) {
+                    return;
                 }
 
                 if (found) {
@@ -602,13 +642,22 @@ const LaboratorioResultados = () => {
     };
 
     const carregarDados = async (protocol, currentSelectedId = selectedExamId, targetExamCode = null) => {
+        const requestId = ++detailRequestIdRef.current;
+        const targetCategory = activeCategoryRef.current;
         try {
             setLoading(true);
             const protocolToSearch = protocol || selectedAttendance?.protocol_number || currentAttendance?.protocol_number;
             if (!protocolToSearch) {
                 return [];
             }
-            const data = await laboratorioResultadosService.getResultadosPendentes(protocolToSearch);
+            const data = await laboratorioResultadosService.getResultadosPendentes(protocolToSearch, {
+                categoria: targetCategory
+            });
+
+            if (requestId !== detailRequestIdRef.current || targetCategory !== activeCategoryRef.current) {
+                return [];
+            }
+
             setAttendances(data);
             
             // Se já tem um selecionado e ele existe, mantém. Se não, aplica ordenação e pega o primeiro pendente.
@@ -655,9 +704,12 @@ const LaboratorioResultados = () => {
             
             return data;
         } catch (error) {
+            if (requestId !== detailRequestIdRef.current) return [];
             console.error("Erro ao buscar exames", error);
         } finally {
-            setLoading(false);
+            if (requestId === detailRequestIdRef.current) {
+                setLoading(false);
+            }
         }
     };
 
@@ -788,14 +840,23 @@ const LaboratorioResultados = () => {
 
     const handleNavigatePatient = async (direction) => {
         if (!selectedAttendance || loading || saving) return;
+        const targetCategory = activeCategoryRef.current;
+        const requestId = ++detailRequestIdRef.current;
         
         try {
             setLoading(true);
             const currentPatientCode = currentAttendance?.pacienteCodigo || selectedAttendance?.pacienteCodigo;
-            const vizinho = await laboratorioResultadosService.getVizinhoAttendance(currentPatientCode, direction);
+            const vizinho = await laboratorioResultadosService.getVizinhoAttendance(currentPatientCode, direction, {
+                categoria: targetCategory,
+                tenantId: currentTenantId || null
+            });
+
+            if (requestId !== detailRequestIdRef.current || targetCategory !== activeCategoryRef.current) {
+                return;
+            }
 
             if (!vizinho) {
-                setFeedbackMsg({ type: 'info', text: direction === 'prev' ? 'Não há paciente anterior na sequência.' : 'Fim da sequência de pacientes.' });
+                setFeedbackMsg({ type: 'info', text: direction === 'prev' ? 'Não há paciente anterior na sequência desta categoria.' : 'Fim da sequência de pacientes desta categoria.' });
                 setTimeout(() => setFeedbackMsg(null), 3000);
                 setLoading(false);
                 return;
@@ -811,8 +872,44 @@ const LaboratorioResultados = () => {
             executePatientNavigation({ protocol_number: vizinho.protocol_number }, selectedResult?.exameCodigo);
         } catch (error) {
             console.error('Erro ao navegar:', error);
-            setLoading(false);
+            if (requestId === detailRequestIdRef.current) {
+                setLoading(false);
+            }
         }
+    };
+
+    const applyCategorySwitch = (targetCategory) => {
+        activeCategoryRef.current = targetCategory;
+        setActiveCategory(targetCategory);
+        detailRequestIdRef.current += 1;
+        lastFocusedExamRef.current = null;
+        setSelectedAttendance(null);
+        setAttendances([]);
+        setSelectedExamId(null);
+        setFormValues({});
+        setInitialFormValues({});
+        setGeneralObservation('');
+        setInitialGeneralObservation('');
+        setSelectedAnalyzer(null);
+        setIsAnalyzerChanged(false);
+        setFeedbackMsg(null);
+        setSaveStatus('idle');
+        setIsEditingOrigin(false);
+        setIsEditingPatientCode(false);
+        setSearchResults(null);
+        setNextCursor(0);
+        setHasMore(false);
+        executeSearch({ keepSelectedAttendance: false, categoryOverride: targetCategory });
+    };
+
+    const handleCategoryTabClick = (targetCategory) => {
+        if (targetCategory === activeCategory || saving) return;
+        if (selectedAttendance && checkUnsavedChanges()) {
+            setPendingNavigation({ type: 'category_tab', targetCategory });
+            setShowUnsavedModal(true);
+            return;
+        }
+        applyCategorySwitch(targetCategory);
     };
 
     const handleSelectExamWithCheck = (result, skipUnsavedCheck = false) => {
@@ -851,6 +948,8 @@ const LaboratorioResultados = () => {
             setInitialFormValues({});
             setGeneralObservation('');
             setInitialGeneralObservation('');
+        } else if (pendingNavigation?.type === 'category_tab') {
+            applyCategorySwitch(pendingNavigation.targetCategory);
         } else if (pendingNavigation?.type === 'patient') {
             executePatientNavigation(pendingNavigation.targetAttendance, pendingNavigation.targetExamCode);
         } else if (pendingNavigation?.type === 'patient_global') {
@@ -917,14 +1016,25 @@ const LaboratorioResultados = () => {
         }
 
         const code = directPatientCodeValue.trim();
+        const targetCategory = activeCategoryRef.current;
+        const requestId = ++detailRequestIdRef.current;
 
         try {
             setLoading(true);
             const result = await laboratorioResultadosService.buscarAtendimentosProgressivos({
-                filtros: { patient_code: code, status: 'Todos' },
+                filtros: {
+                    patient_code: code,
+                    status: 'Todos',
+                    categoria: targetCategory,
+                    tenantId: currentTenantId || null
+                },
                 cursor: 0,
                 limit: 1
             });
+
+            if (requestId !== detailRequestIdRef.current || targetCategory !== activeCategoryRef.current) {
+                return;
+            }
 
             if (result && result.items && result.items.length > 0) {
                 const att = result.items[0];
@@ -940,8 +1050,9 @@ const LaboratorioResultados = () => {
                 executePatientNavigation({ protocol_number: att.protocol_number }, selectedResult?.exameCodigo);
                 setIsEditingPatientCode(false);
             } else {
-                setFeedbackMsg({ type: 'error', text: 'Paciente não encontrado ou sem atendimentos.' });
-                setTimeout(() => setFeedbackMsg(null), 3000);
+                const categoryLabel = targetCategory === LAB_EXAM_CATEGORIES.CITOLOGIA ? 'Citologia' : 'Exames gerais';
+                setFeedbackMsg({ type: 'error', text: `Paciente não encontrado ou sem exames de ${categoryLabel}.` });
+                setTimeout(() => setFeedbackMsg(null), 3500);
                 setLoading(false);
                 if (directPatientCodeRef.current) {
                     directPatientCodeRef.current.focus();
@@ -950,9 +1061,11 @@ const LaboratorioResultados = () => {
             }
         } catch (error) {
             console.error('Erro ao buscar paciente direto:', error);
-            setFeedbackMsg({ type: 'error', text: 'Erro ao buscar paciente.' });
-            setTimeout(() => setFeedbackMsg(null), 3000);
-            setLoading(false);
+            if (requestId === detailRequestIdRef.current) {
+                setFeedbackMsg({ type: 'error', text: 'Erro ao buscar paciente.' });
+                setTimeout(() => setFeedbackMsg(null), 3000);
+                setLoading(false);
+            }
         }
     };
 
@@ -1431,7 +1544,10 @@ const LaboratorioResultados = () => {
                 const currentPatientCode = currentAttendance?.pacienteCodigo || selectedAttendance?.pacienteCodigo;
                 let vizinho = null;
                 try {
-                    vizinho = await laboratorioResultadosService.getVizinhoAttendance(currentPatientCode, 'next');
+                    vizinho = await laboratorioResultadosService.getVizinhoAttendance(currentPatientCode, 'next', {
+                        categoria: activeCategoryRef.current,
+                        tenantId: currentTenantId || null
+                    });
                 } catch (error) {
                     console.error('[LaboratorioResultados] Erro ao buscar próximo paciente após salvar:', error);
                 }
@@ -1716,6 +1832,30 @@ const LaboratorioResultados = () => {
                     <p className="lab-subtitle">Busca e digitação dos resultados de exames</p>
                 </div>
             </header>
+
+            {/* Abas de separação operacional */}
+            <div className="lab-res-category-tabs" role="tablist" aria-label="Área de trabalho de resultados">
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeCategory === LAB_EXAM_CATEGORIES.GERAIS}
+                    className={`lab-res-category-tab ${activeCategory === LAB_EXAM_CATEGORIES.GERAIS ? 'active' : ''}`}
+                    onClick={() => handleCategoryTabClick(LAB_EXAM_CATEGORIES.GERAIS)}
+                    disabled={saving}
+                >
+                    Exames gerais
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA}
+                    className={`lab-res-category-tab ${activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA ? 'active' : ''}`}
+                    onClick={() => handleCategoryTabClick(LAB_EXAM_CATEGORIES.CITOLOGIA)}
+                    disabled={saving}
+                >
+                    Citologia
+                </button>
+            </div>
 
             {/* Filtros */}
             {!selectedAttendance && (
@@ -2911,7 +3051,26 @@ const LaboratorioResultados = () => {
                     onChanged={async () => {
                         const protocol = currentAttendance?.protocol_number || selectedAttendance?.protocol_number;
                         if (protocol) {
-                            await carregarDados(protocol, selectedExamId);
+                            const updated = await carregarDados(protocol, selectedExamId);
+                            const remaining = updated?.[0]?.resultados || [];
+                            if (remaining.length === 0) {
+                                lastFocusedExamRef.current = null;
+                                setSelectedAttendance(null);
+                                setAttendances([]);
+                                setSelectedExamId(null);
+                                setFormValues({});
+                                setInitialFormValues({});
+                                setGeneralObservation('');
+                                setInitialGeneralObservation('');
+                                setSelectedAnalyzer(null);
+                                setIsAnalyzerChanged(false);
+                                setFeedbackMsg({
+                                    type: 'info',
+                                    text: 'Não restam exames desta categoria neste atendimento. Retornando para a fila.'
+                                });
+                                setTimeout(() => setFeedbackMsg(null), 4000);
+                                await executeSearch({ keepSelectedAttendance: false });
+                            }
                         }
                     }}
                 />

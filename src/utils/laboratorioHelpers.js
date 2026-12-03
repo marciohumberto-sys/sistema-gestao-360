@@ -1,4 +1,5 @@
 export const ATTENDANCE_ORIGINS = [
+    { value: 'CASA DA MULHER', label: 'CASA DA MULHER' },
     { value: 'CENTRAL', label: 'CENTRAL' },
     { value: 'DOMICILIAR', label: 'DOMICILIAR' },
     { value: 'SAD', label: 'SAD' },
@@ -47,6 +48,7 @@ export const normalizeString = (str) => {
 };
 
 const ATTENDANCE_ORIGIN_LABELS = {
+    'CASA DA MULHER': 'CASA DA MULHER',
     UPA: 'UPA',
     UNIDADE_MISTA: 'UMSJ',
     SAD: 'SAD',

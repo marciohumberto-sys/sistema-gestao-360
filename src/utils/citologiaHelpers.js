@@ -5,6 +5,11 @@
 
 export const CITOLOGIA_EXAM_CODE = 'CIT';
 
+export const LAB_EXAM_CATEGORIES = {
+    GERAIS: 'GERAIS',
+    CITOLOGIA: 'CITOLOGIA'
+};
+
 export const CITOLOGIA_REPORT_TITLE = 'CITOLOGIA ONCÓTICA CÉRVICO-VAGINAL';
 
 export const CITOLOGIA_TECHNICAL_NOTE =
@@ -45,6 +50,29 @@ export const CITOLOGIA_MULTILINE_PARAM_CODES = new Set([
 
 export function isCitologiaExam(examCode) {
     return String(examCode || '').trim().toUpperCase() === CITOLOGIA_EXAM_CODE;
+}
+
+export function matchesExamCategory(examCode, category) {
+    if (category === undefined || category === null || String(category).trim() === '') {
+        return true;
+    }
+
+    const normalizedCategory = String(category).trim().toUpperCase();
+    const normalizedCode = String(examCode || '').trim().toUpperCase();
+
+    if (!normalizedCode) {
+        return false;
+    }
+
+    if (normalizedCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
+        return isCitologiaExam(normalizedCode);
+    }
+
+    if (normalizedCategory === LAB_EXAM_CATEGORIES.GERAIS) {
+        return !isCitologiaExam(normalizedCode);
+    }
+
+    return true;
 }
 
 export function getCitologiaParamCode(param) {
@@ -198,26 +226,6 @@ export function buildCitologiaReportData(selectedExam, examDetails = []) {
             });
         });
     });
-
-    const generalObsRaw =
-        selectedExam?.observacaoGeral ??
-        selectedExam?.general_observation ??
-        '';
-    const generalObs = typeof generalObsRaw === 'string' ? generalObsRaw.trim() : '';
-
-    if (generalObs) {
-        const obsChunks = splitCitologiaTextIntoChunks(generalObs);
-        obsChunks.forEach((chunk, chunkIdx) => {
-            blocks.push({
-                key: `cit-obs-${chunkIdx}`,
-                kind: 'general_observation',
-                label: chunkIdx === 0 ? 'Observação Geral do Exame' : '',
-                text: chunk,
-                isFirstOfField: chunkIdx === 0,
-                isLastOfField: chunkIdx === obsChunks.length - 1
-            });
-        });
-    }
 
     blocks.push({
         key: 'cit-technical-note',

@@ -1055,5 +1055,49 @@
     cursor: default;
 }
 
+/* ==========================================================================
+   ABAS DE SEPARAÇÃO OPERACIONAL — RESULTADOS (EXAMES GERAIS / CITOLOGIA)
+   ========================================================================== */
+.lab-res-category-tabs {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 1rem;
+    border-bottom: 1px solid #e2e8f0;
+    padding-bottom: 0;
+}
+
+.lab-res-category-tab {
+    appearance: none;
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 0.55rem 1rem;
+    margin-bottom: -1px;
+    font-family: inherit;
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: #64748b;
+    cursor: pointer;
+    border-radius: 6px 6px 0 0;
+    transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.lab-res-category-tab:hover:not(:disabled) {
+    color: #1e293b;
+    background-color: #f8fafc;
+}
+
+.lab-res-category-tab.active {
+    color: #2563eb;
+    background-color: #eff6ff;
+    border-bottom-color: #2563eb;
+}
+
+.lab-res-category-tab:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
 
 

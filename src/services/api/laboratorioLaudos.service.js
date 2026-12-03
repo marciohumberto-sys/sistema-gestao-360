@@ -1,4 +1,70 @@
 import { supabase } from '../../lib/supabase';
+import {
+    CITOLOGIA_EXAM_CODE,
+    LAB_EXAM_CATEGORIES,
+    isCitologiaExam,
+    matchesExamCategory
+} from '../../utils/citologiaHelpers';
+
+const citologiaExamIdsCache = new Map();
+
+const normalizeLaudosCategory = (categoria) => {
+    if (categoria === undefined || categoria === null) return null;
+    const normalized = String(categoria).trim().toUpperCase();
+    if (normalized === LAB_EXAM_CATEGORIES.GERAIS || normalized === LAB_EXAM_CATEGORIES.CITOLOGIA) {
+        return normalized;
+    }
+    return null;
+};
+
+const resolveCitologiaExamIds = async (tenantId = null) => {
+    const cacheKey = tenantId ? String(tenantId) : '__rls__';
+    const cached = citologiaExamIdsCache.get(cacheKey);
+    if (Array.isArray(cached) && cached.length > 0) {
+        return cached;
+    }
+
+    // Não filtra is_active para considerar também exames CIT históricos desativados
+    let query = supabase
+        .from('lab_exams')
+        .select('id, code, tenant_id')
+        .ilike('code', CITOLOGIA_EXAM_CODE);
+
+    if (tenantId) {
+        query = query.eq('tenant_id', tenantId);
+    }
+
+    const { data, error } = await query;
+    if (error) throw error;
+
+    const ids = (data || [])
+        .filter(row => isCitologiaExam(row.code))
+        .map(row => row.id)
+        .filter(Boolean);
+
+    if (ids.length > 0) {
+        citologiaExamIdsCache.set(cacheKey, ids);
+    }
+    return ids;
+};
+
+const normalizeDocumentValue = (value) => {
+    if (value === null || value === undefined) return '';
+    return String(value).replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+};
+
+const sanitizePostgrestFilterText = (value) => {
+    return String(value || '')
+        .trim()
+        .replace(/[,()"\\%_*]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+};
+
+const formatCpfWithMask = (digits11) => {
+    if (!/^\d{11}$/.test(digits11)) return '';
+    return digits11.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, '$1.$2.$3-$4');
+};
 
 export const laboratorioLaudosService = {
     formatDateOnly: (dateString) => {
@@ -12,20 +78,80 @@ export const laboratorioLaudosService = {
 
     buscarLaudos: async (filters = {}) => {
         try {
+            const activeCategory = normalizeLaudosCategory(filters.categoria);
+            let citologiaExamIds = [];
+            if (activeCategory) {
+                citologiaExamIds = await resolveCitologiaExamIds(filters.tenantId || null);
+                if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA && citologiaExamIds.length === 0) {
+                    return { data: [], hasMore: false };
+                }
+            }
+            const citologiaExamIdSet = new Set(citologiaExamIds);
+
             // 1. Resolve Patient IDs if needed (evita buscar milhares de pacientes depois)
             let matchedPatientIds = null;
-            if (filters.patient || filters.patientCode) {
-                let patQuery = supabase.from('lab_patients').select('id');
-                if (filters.patient) {
-                    patQuery = patQuery.ilike('full_name', `%${filters.patient}%`);
+            const rawPatientSearch = typeof filters.patient === 'string' ? filters.patient.trim() : '';
+            const rawPatientCode = typeof filters.patientCode === 'string' ? filters.patientCode.trim() : '';
+
+            if (rawPatientSearch || rawPatientCode) {
+                let patQuery = supabase.from('lab_patients').select('id, full_name, cpf, rg');
+                const normalizedDocSearch = normalizeDocumentValue(rawPatientSearch);
+                const sanitizedNameSearch = sanitizePostgrestFilterText(rawPatientSearch);
+
+                if (rawPatientSearch) {
+                    const orConditions = [];
+
+                    if (sanitizedNameSearch) {
+                        orConditions.push(`full_name.ilike.%${sanitizedNameSearch}%`);
+                    }
+
+                    if (normalizedDocSearch) {
+                        orConditions.push(`cpf.eq.${normalizedDocSearch}`);
+                        orConditions.push(`rg.eq.${normalizedDocSearch}`);
+
+                        if (sanitizedNameSearch && sanitizedNameSearch.toUpperCase() !== normalizedDocSearch) {
+                            orConditions.push(`cpf.eq.${sanitizedNameSearch}`);
+                            orConditions.push(`rg.eq.${sanitizedNameSearch}`);
+                        }
+
+                        if (/^\d{11}$/.test(normalizedDocSearch)) {
+                            orConditions.push(`cpf.eq.${formatCpfWithMask(normalizedDocSearch)}`);
+                        }
+
+                        if (normalizedDocSearch.length >= 3 && /\d/.test(normalizedDocSearch)) {
+                            const wildcardPattern = normalizedDocSearch.split('').join('%');
+                            orConditions.push(`cpf.ilike.${wildcardPattern}`);
+                            orConditions.push(`rg.ilike.${wildcardPattern}`);
+                        }
+                    }
+
+                    if (orConditions.length > 0) {
+                        patQuery = patQuery.or(orConditions.join(','));
+                    }
                 }
-                if (filters.patientCode) {
-                    patQuery = patQuery.ilike('code', `%${filters.patientCode}%`);
+                if (rawPatientCode) {
+                    patQuery = patQuery.ilike('code', `%${rawPatientCode}%`);
                 }
                 const { data: matched, error: patErr } = await patQuery;
                 if (patErr) throw patErr;
-                if (!matched || matched.length === 0) return { data: [], hasMore: false };
-                matchedPatientIds = matched.map(p => p.id);
+
+                let filteredMatched = matched || [];
+                if (rawPatientSearch && filteredMatched.length > 0) {
+                    const lowerNameSearch = sanitizedNameSearch.toLowerCase();
+                    filteredMatched = filteredMatched.filter((p) => {
+                        const nameMatches = lowerNameSearch
+                            ? String(p.full_name || '').toLowerCase().includes(lowerNameSearch)
+                            : false;
+                        const docMatches = normalizedDocSearch
+                            ? normalizeDocumentValue(p.cpf) === normalizedDocSearch ||
+                              normalizeDocumentValue(p.rg) === normalizedDocSearch
+                            : false;
+                        return nameMatches || docMatches;
+                    });
+                }
+
+                if (filteredMatched.length === 0) return { data: [], hasMore: false };
+                matchedPatientIds = filteredMatched.map(p => p.id);
             }
 
             // ETAPA A: Descobrir até 50 attendance_id distintos que possuam resultados compatíveis
@@ -42,7 +168,22 @@ export const laboratorioLaudosService = {
             const statusFilter = filters.status;
             
             while (hasMore && attendanceIds.length < TARGET_COUNT) {
-                let attendancesQuery = supabase.from('lab_attendances').select('id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams(exam_id, collection_date, collection_time)');
+                let attendancesQuery;
+                if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
+                    attendancesQuery = supabase
+                        .from('lab_attendances')
+                        .select('id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams!inner(exam_id, collection_date, collection_time)')
+                        .in('lab_attendance_exams.exam_id', citologiaExamIds);
+                } else if (activeCategory === LAB_EXAM_CATEGORIES.GERAIS && citologiaExamIds.length > 0) {
+                    attendancesQuery = supabase
+                        .from('lab_attendances')
+                        .select('id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams!inner(exam_id, collection_date, collection_time)')
+                        .not('lab_attendance_exams.exam_id', 'in', `(${citologiaExamIds.join(',')})`);
+                } else {
+                    attendancesQuery = supabase
+                        .from('lab_attendances')
+                        .select('id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams(exam_id, collection_date, collection_time)');
+                }
                 
                 if (matchedPatientIds) {
                     attendancesQuery = attendancesQuery.in('patient_id', matchedPatientIds);
@@ -74,6 +215,9 @@ export const laboratorioLaudosService = {
                 const chunkAttIds = attendancesChunk.map(a => a.id);
                 
                 let query = supabase.from('lab_results').select('id, attendance_id, exam_id, status').in('attendance_id', chunkAttIds);
+                if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
+                    query = query.in('exam_id', citologiaExamIds);
+                }
                 if (statusFilter === 'LIBERADO') {
                     query = query.eq('status', 'LIBERADO');
                 } else {
@@ -89,6 +233,9 @@ export const laboratorioLaudosService = {
                     if (exError) throw exError;
                     
                     let validExams = exData || [];
+                    if (activeCategory) {
+                        validExams = validExams.filter(e => matchesExamCategory(e.code, activeCategory));
+                    }
                     if (filters.exam) {
                         const searchExam = filters.exam.toLowerCase();
                         validExams = validExams.filter(e => (e.code && e.code.toLowerCase().includes(searchExam)) || (e.name && e.name.toLowerCase().includes(searchExam)));
@@ -152,6 +299,10 @@ export const laboratorioLaudosService = {
                     .select('id, attendance_id, exam_id, status, created_at, general_observation, typed_at, checked_at, released_at, responsible_name, responsible_crbm, responsible_signature_path, last_printed_at, last_downloaded_at, analyzer_name')
                     .in('attendance_id', chunk);
 
+                if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
+                    query = query.in('exam_id', citologiaExamIds);
+                }
+
                 if (statusFilter === 'LIBERADO') {
                     query = query.eq('status', 'LIBERADO');
                 } else {
@@ -175,6 +326,10 @@ export const laboratorioLaudosService = {
                     .in('id', chunk);
                 if (exError) throw exError;
                 if (exData) exams = exams.concat(exData);
+            }
+
+            if (activeCategory) {
+                exams = exams.filter(e => matchesExamCategory(e.code, activeCategory));
             }
 
             if (filters.exam) {
@@ -234,7 +389,17 @@ export const laboratorioLaudosService = {
 
                 if (!att || !pat || !ex) return null;
 
-                const attExam = att.lab_attendance_exams?.find(ae => ae.exam_id === r.exam_id);
+                const categoryAttExams = (att.lab_attendance_exams || []).filter(ae => {
+                    if (!activeCategory) return true;
+                    if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
+                        return citologiaExamIdSet.has(ae.exam_id);
+                    }
+                    if (activeCategory === LAB_EXAM_CATEGORIES.GERAIS) {
+                        return Boolean(ae.exam_id) && !citologiaExamIdSet.has(ae.exam_id);
+                    }
+                    return true;
+                });
+                const attExam = categoryAttExams.find(ae => ae.exam_id === r.exam_id);
 
                 let idade = '';
                 if (pat.birth_date) {
@@ -263,7 +428,7 @@ export const laboratorioLaudosService = {
                     local_entrega: att.delivery_location,
                     medico: att.requesting_doctor,
                     attendance_origin: att.attendance_origin,
-                    totalExams: att.lab_attendance_exams?.length || 0,
+                    totalExams: categoryAttExams.length || 0,
                     exameId: ex.id,
                     exameCodigo: ex.code,
                     exameNome: ex.name,
@@ -585,8 +750,9 @@ export const laboratorioLaudosService = {
      * Carrega a lista completa de exames do atendimento para visualização de status
      * na tela de Laudos (distinguindo LIBERADOS de PENDENTES).
      */
-    carregarExamesDoAtendimento: async (attendanceId, protocolNumber) => {
+    carregarExamesDoAtendimento: async (attendanceId, protocolNumber, options = {}) => {
         try {
+            const activeCategory = normalizeLaudosCategory(options?.categoria);
             let attId = attendanceId;
             if (!attId && protocolNumber) {
                 const { data: att } = await supabase
@@ -690,6 +856,10 @@ export const laboratorioLaudosService = {
                         printsOnReport: ex.prints_on_report !== false
                     };
                 });
+            }
+
+            if (activeCategory) {
+                unifiedList = unifiedList.filter(item => matchesExamCategory(item.exameCodigo, activeCategory));
             }
 
             // Ordenar: print_order ASC → exameCodigo ASC → id ASC

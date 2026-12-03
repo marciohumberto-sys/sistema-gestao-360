@@ -1484,9 +1484,9 @@
 
 
 /* LAUDOS EXACT UNIQUE CLASSES (GRID OVERRIDE) */
-.laudos-first-row-flex {
+.lab-laudos-container .lab-filters-grid.laudos-first-row-flex {
     display: grid !important;
-    grid-template-columns: 150px minmax(220px, 1fr) 135px 210px 130px 120px !important;
+    grid-template-columns: 150px minmax(240px, 70fr) minmax(110px, 30fr) 210px 130px 120px !important;
     gap: 12px !important;
     align-items: end !important;
     width: 100% !important;
@@ -1495,10 +1495,57 @@
     box-sizing: border-box !important;
 }
 
+.lab-laudos-container .lab-filters-grid.laudos-first-row-flex > div {
+    flex: initial !important;
+    width: 100% !important;
+    min-width: 0 !important;
+}
+
+.lab-laudos-container .lab-filters-grid.laudos-first-row-flex > div:nth-child(6) button {
+    width: 100% !important;
+    white-space: nowrap !important;
+}
+
 @media (max-width: 1199px) {
-    .laudos-first-row-flex {
+    .lab-laudos-container .lab-filters-grid.laudos-first-row-flex {
         display: flex !important;
         flex-wrap: wrap !important;
+    }
+
+    .lab-laudos-container .lab-filters-grid.laudos-first-row-flex > div:nth-child(1) {
+        flex: 0 0 150px !important;
+        width: 150px !important;
+        min-width: 150px !important;
+    }
+
+    .lab-laudos-container .lab-filters-grid.laudos-first-row-flex > div:nth-child(2) {
+        flex: 70 1 240px !important;
+        width: auto !important;
+        min-width: 220px !important;
+    }
+
+    .lab-laudos-container .lab-filters-grid.laudos-first-row-flex > div:nth-child(3) {
+        flex: 30 1 115px !important;
+        width: auto !important;
+        min-width: 115px !important;
+    }
+
+    .lab-laudos-container .lab-filters-grid.laudos-first-row-flex > div:nth-child(4) {
+        flex: 0 0 210px !important;
+        width: 210px !important;
+        min-width: 210px !important;
+    }
+
+    .lab-laudos-container .lab-filters-grid.laudos-first-row-flex > div:nth-child(5) {
+        flex: 0 0 130px !important;
+        width: 130px !important;
+        min-width: 130px !important;
+    }
+
+    .lab-laudos-container .lab-filters-grid.laudos-first-row-flex > div:nth-child(6) {
+        flex: 0 0 120px !important;
+        width: 120px !important;
+        min-width: 120px !important;
     }
 }
 
@@ -2461,32 +2508,22 @@
     color: #334155;
 }
 
-.laudo-citologia-paragraph-block,
-.laudo-citologia-obs-block {
+.laudo-citologia-paragraph-block {
     width: 100%;
     box-sizing: border-box;
     padding: 0 2px;
 }
 
-.laudo-citologia-paragraph-block.is-field-start,
-.laudo-citologia-obs-block.is-field-start {
+.laudo-citologia-paragraph-block.is-field-start {
     margin-top: 8px;
 }
 
-.laudo-citologia-paragraph-block.is-field-continuation,
-.laudo-citologia-obs-block.is-field-continuation {
+.laudo-citologia-paragraph-block.is-field-continuation {
     margin-top: 2px;
 }
 
-.laudo-citologia-paragraph-block.is-field-end,
-.laudo-citologia-obs-block.is-field-end {
+.laudo-citologia-paragraph-block.is-field-end {
     margin-bottom: 6px;
-}
-
-.laudo-citologia-obs-block.is-field-start {
-    margin-top: 10px;
-    padding-top: 8px;
-    border-top: 1px dashed #cbd5e1;
 }
 
 .laudo-citologia-field-title {
@@ -2522,4 +2559,54 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     word-break: break-word;
+}
+
+/* ==========================================================================
+   ABAS DE SEPARAÇÃO OPERACIONAL — LAUDOS (EXAMES GERAIS / CITOLOGIA)
+   ========================================================================== */
+.lab-laudos-category-tabs {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 1rem;
+    border-bottom: 1px solid #e2e8f0;
+    padding-bottom: 0;
+}
+
+.lab-laudos-category-tab {
+    appearance: none;
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 0.55rem 1rem;
+    margin-bottom: -1px;
+    font-family: inherit;
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: #64748b;
+    cursor: pointer;
+    border-radius: 6px 6px 0 0;
+    transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.lab-laudos-category-tab:hover:not(:disabled) {
+    color: #1e293b;
+    background-color: #f8fafc;
+}
+
+.lab-laudos-category-tab.active {
+    color: #2563eb;
+    background-color: #eff6ff;
+    border-bottom-color: #2563eb;
+}
+
+.lab-laudos-category-tab:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+@media print {
+    .lab-laudos-category-tabs {
+        display: none !important;
+    }
 }
