@@ -9,8 +9,1138 @@ import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
 import { laboratorioMapasService } from '../../services/api/laboratorioMapas.service';
 import { canWriteLaboratorio } from '../../utils/laboratorioAcl';
+import {
+    formatProtocolDisplay,
+    parseOperationalReference,
+    compareProtocolNumbers
+} from '../../utils/laboratorioHelpers';
 
 import './LaboratorioMapas.css';
+
+// ============================================================================
+// Helpers puros de domínio, consolidação virtual e formatação de Mapas
+// ============================================================================
+
+export const escapeHtml = (unsafe) => {
+    if (unsafe === null || unsafe === undefined || unsafe === '') return '';
+    return String(unsafe)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#039;");
+};
+
+export const formatDate = (dateStr) => {
+    if (!dateStr) return '';
+    let clean = String(dateStr);
+    if (clean.includes('T')) clean = clean.split('T')[0];
+    const [y, m, d] = clean.split('-');
+    if (!y || !m || !d) return clean;
+    return `${d}/${m}/${y}`;
+};
+
+export const formatMapOrigin = (rawOrigin) => {
+    if (rawOrigin === null || rawOrigin === undefined) return 'NÃO INFORMADO';
+    const trimmed = String(rawOrigin).trim();
+    if (!trimmed) return 'NÃO INFORMADO';
+    if (trimmed === 'UNIDADE_MISTA') return 'UNIDADE MISTA';
+    if (trimmed === 'URGENCIA') return 'URGÊNCIA';
+    return trimmed.replace(/_/g, ' ');
+};
+
+/**
+ * Interpreta um campo dedicado de filtro de protocolo (Inicial ou Final),
+ * aceitando LAB-YYYY-NNNN, YYYY-NNNN ou sequência numérica pura combinada ao ano da data selecionada.
+ * Nunca interpreta o valor como código de paciente.
+ */
+export const parseProtocolFilterInput = (rawInput, referenceDate) => {
+    const ref = parseOperationalReference(rawInput);
+
+    if (ref.kind === 'EMPTY') {
+        return { kind: 'EMPTY', valid: true };
+    }
+
+    if (ref.kind === 'FULL_PROTOCOL' || ref.kind === 'SHORT_PROTOCOL') {
+        if (
+            !Number.isSafeInteger(ref.year) ||
+            ref.year < 1900 ||
+            !Number.isSafeInteger(ref.sequence) ||
+            ref.sequence < 0
+        ) {
+            return {
+                kind: 'INVALID',
+                valid: false,
+                error: 'Protocolo fora dos limites numéricos válidos.'
+            };
+        }
+
+        return {
+            kind: 'PROTOCOL',
+            valid: true,
+            year: ref.year,
+            sequence: ref.sequence,
+            canonicalProtocol: ref.canonicalProtocol,
+            displayProtocol: formatProtocolDisplay(ref.canonicalProtocol)
+        };
+    }
+
+    if (ref.kind === 'NUMERIC_AMBIGUOUS') {
+        const yearMatch = String(referenceDate || '').trim().match(/^(\d{4})-\d{2}-\d{2}$/);
+        if (!yearMatch) {
+            return {
+                kind: 'INVALID',
+                valid: false,
+                error: 'Informe uma data válida para utilizar a sequência numérica do protocolo.'
+            };
+        }
+
+        const yearStr = yearMatch[1];
+        const year = Number(yearStr);
+        const sequence = Number(ref.digits);
+
+        if (
+            !Number.isSafeInteger(year) ||
+            year < 1900 ||
+            !Number.isSafeInteger(sequence) ||
+            sequence < 0
+        ) {
+            return {
+                kind: 'INVALID',
+                valid: false,
+                error: 'Sequência numérica de protocolo inválida.'
+            };
+        }
+
+        const paddedSeq = ref.digits.length < 4 ? ref.digits.padStart(4, '0') : ref.digits;
+        const canonicalProtocol = `LAB-${yearStr}-${paddedSeq}`;
+
+        return {
+            kind: 'PROTOCOL',
+            valid: true,
+            year,
+            sequence,
+            canonicalProtocol,
+            displayProtocol: formatProtocolDisplay(canonicalProtocol)
+        };
+    }
+
+    return {
+        kind: 'INVALID',
+        valid: false,
+        error: 'Formato de protocolo inválido. Utilize 2026-5643, LAB-2026-5643 ou apenas a sequência numérica.'
+    };
+};
+
+/**
+ * Valida o par Protocolo Inicial / Protocolo Final (ambos vazios = todos; parcial = erro; invertido = erro).
+ */
+export const resolveProtocolRangeFilters = (rawStart, rawEnd, referenceDate) => {
+    if (!referenceDate || !/^\d{4}-\d{2}-\d{2}$/.test(String(referenceDate).trim())) {
+        return { valid: false, error: 'Informe a data.' };
+    }
+
+    const startParsed = parseProtocolFilterInput(rawStart, referenceDate);
+    const endParsed = parseProtocolFilterInput(rawEnd, referenceDate);
+
+    const hasStart = startParsed.kind !== 'EMPTY';
+    const hasEnd = endParsed.kind !== 'EMPTY';
+
+    if ((hasStart && !hasEnd) || (!hasStart && hasEnd)) {
+        return {
+            valid: false,
+            error: 'Preencha os dois protocolos (inicial e final) ou deixe ambos em branco para gerar todos os atendimentos.'
+        };
+    }
+
+    if (!hasStart && !hasEnd) {
+        return {
+            valid: true,
+            hasRange: false,
+            startProtocol: null,
+            endProtocol: null,
+            startDisplay: null,
+            endDisplay: null
+        };
+    }
+
+    if (!startParsed.valid) {
+        return { valid: false, error: startParsed.error };
+    }
+
+    if (!endParsed.valid) {
+        return { valid: false, error: endParsed.error };
+    }
+
+    if (compareProtocolNumbers(startParsed.canonicalProtocol, endParsed.canonicalProtocol) > 0) {
+        return {
+            valid: false,
+            error: 'O protocolo inicial não pode ser maior que o protocolo final.'
+        };
+    }
+
+    return {
+        valid: true,
+        hasRange: true,
+        startProtocol: startParsed.canonicalProtocol,
+        endProtocol: endParsed.canonicalProtocol,
+        startDisplay: startParsed.displayProtocol,
+        endDisplay: endParsed.displayProtocol
+    };
+};
+
+/**
+ * Identifica se um lote utiliza o modelo versão 2.0 (baseado em protocolo) ou legado versão 1.0.
+ */
+export const isProtocolBatch = (lote, snapInfo = null) => {
+    if (lote?.isVirtual) return true;
+    const version = String(snapInfo?.snapshot_version || lote?.snapshot_version || '').trim();
+    if (version === '2.0') return true;
+    if (version === '1.0') return false;
+    return Boolean(
+        lote?.start_protocol ||
+        lote?.end_protocol ||
+        snapInfo?.metadata?.protocol_range
+    );
+};
+
+/**
+ * Formata a identificação de faixa para a lista lateral de lotes e modais.
+ */
+export const formatBatchRangeLabel = (lote, snapInfo = null) => {
+    if (isProtocolBatch(lote, snapInfo)) {
+        const rawStart = lote?.start_protocol || snapInfo?.metadata?.protocol_range?.start || null;
+        const rawEnd = lote?.end_protocol || snapInfo?.metadata?.protocol_range?.end || null;
+        const startFmt = formatProtocolDisplay(rawStart, '');
+        const endFmt = formatProtocolDisplay(rawEnd, '');
+
+        if (startFmt && endFmt) {
+            return `Prot.: ${startFmt} a ${endFmt}`;
+        }
+        if (startFmt || endFmt) {
+            return `Prot.: ${startFmt || endFmt}`;
+        }
+        return 'Prot.: Todos';
+    }
+
+    const codeStart = snapInfo?.metadata?.code_range?.start ?? lote?.start_patient_code ?? '';
+    const codeEnd = snapInfo?.metadata?.code_range?.end ?? lote?.end_patient_code ?? '';
+    return `Cód.: ${codeStart} a ${codeEnd}`;
+};
+
+export const resolvePatientDisplayName = (pat, customNamesMap = null) => {
+    const pId = pat?.patient_id;
+    const resolved = pId && customNamesMap ? customNamesMap[pId] : null;
+    if (typeof resolved === 'string' && resolved.trim() !== '') {
+        return resolved.trim();
+    }
+    return pat?.name || '';
+};
+
+/**
+ * Resolve a observação de um bloco sem misturar atendimentos distintos do mesmo paciente.
+ * Em snapshots 2.0, preserva estritamente o valor congelado no snapshot (inclusive quando vazio).
+ */
+export const resolveBlockObservation = (pat, isSnapshotV2, notesByAttendanceId = {}) => {
+    if (isSnapshotV2 || pat?._hasSnapshotObservation) {
+        return typeof pat?.observations === 'string' ? pat.observations.trim() : '';
+    }
+
+    if (typeof pat?.observations === 'string' && pat.observations.trim() !== '') {
+        return pat.observations.trim();
+    }
+
+    const singleAttendanceId = pat?.attendance_id
+        || (Array.isArray(pat?.attendance_ids) && pat.attendance_ids.length === 1 ? pat.attendance_ids[0] : null);
+
+    if (singleAttendanceId && notesByAttendanceId && typeof notesByAttendanceId[singleAttendanceId] === 'string') {
+        const byAtt = notesByAttendanceId[singleAttendanceId].trim();
+        if (byAtt !== '') return byAtt;
+    }
+
+    for (const candidate of [pat?.observation, pat?.obs, pat?.observacao]) {
+        if (typeof candidate === 'string' && candidate.trim() !== '') {
+            return candidate.trim();
+        }
+    }
+
+    return '';
+};
+
+export const deduplicateExamsForPrint = (exams) => {
+    if (!exams || !exams.length) return [];
+    const examMap = new Map();
+    const normalize = (str) => (str || '').toString().trim().toUpperCase();
+
+    const mergeHistories = (hist1, hist2) => {
+        const combined = [...(hist1 || []), ...(hist2 || [])];
+        const unique = [];
+        const seen = new Set();
+        combined.forEach(h => {
+            if (!h || (h.value_numeric === null || h.value_numeric === undefined || h.value_numeric === '') && !h.value_text && !h.observation) return;
+            const key = `${h.date}_${h.value_numeric ?? h.value_text ?? h.observation}`;
+            if (!seen.has(key)) {
+                seen.add(key);
+                unique.push(h);
+            }
+        });
+        return unique.sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 2).reverse();
+    };
+
+    exams.forEach(ex => {
+        const exKey = ex.attendance_exam_id || ex.exam_id || `${normalize(ex.code)}::${normalize(ex.name)}`;
+        
+        if (!examMap.has(exKey)) {
+            const cleanEx = { ...ex };
+            if (cleanEx.parameters && cleanEx.parameters.length > 0) {
+                cleanEx.parameters = cleanEx.parameters.map(p => ({ ...p, history: mergeHistories(p.history, []) }));
+            } else {
+                cleanEx.history = mergeHistories(cleanEx.history, []);
+            }
+            examMap.set(exKey, cleanEx);
+        } else {
+            const existing = examMap.get(exKey);
+            const existingParams = existing.parameters || [];
+            const newParams = ex.parameters || [];
+            
+            let base = existing;
+            let other = ex;
+            
+            if (newParams.length > existingParams.length) {
+                base = ex;
+                other = existing;
+            }
+            
+            const merged = { ...base };
+            if (merged.parameters && merged.parameters.length > 0) {
+                merged.parameters = merged.parameters.map((p, pIdx) => {
+                    const otherP = (other.parameters || [])[pIdx];
+                    return { ...p, history: mergeHistories(p.history, otherP?.history) };
+                });
+            } else {
+                merged.history = mergeHistories(merged.history, other.history);
+            }
+            examMap.set(exKey, merged);
+        }
+    });
+
+    return Array.from(examMap.values());
+};
+
+/**
+ * Ordena os blocos para renderização:
+ * - Em lotes 2.0 / virtuais: ordenação numérica crescente por protocolo (ano, sequência > 9999) + desempate determinístico.
+ * - Em lotes históricos 1.0: preserva estritamente a ordem original do snapshot.
+ */
+export const prepareBlocksForRender = (snapshot, useProtocolLayout) => {
+    const rawBlocks = Array.isArray(snapshot?.patients) ? snapshot.patients : [];
+    if (!useProtocolLayout) {
+        return rawBlocks;
+    }
+
+    return [...rawBlocks].sort((a, b) => {
+        const cmp = compareProtocolNumbers(a?.protocol_number, b?.protocol_number);
+        if (cmp !== 0) return cmp;
+        const timeA = a?.attendance_created_at ? new Date(a.attendance_created_at).getTime() : 0;
+        const timeB = b?.attendance_created_at ? new Date(b.attendance_created_at).getTime() : 0;
+        if (timeA !== timeB) return timeA - timeB;
+        return String(a?.attendance_id || '').localeCompare(String(b?.attendance_id || ''));
+    });
+};
+
+/**
+ * Consolida em memória lotes existentes (v2.0 e/ou v1.0) filtrando estritamente pelos UUIDs exatos
+ * retornados em existing_attendance_exam_ids e agrupando por attendance_id (nunca por patient_id ou código).
+ */
+export const consolidateMapBatchesByProtocol = ({
+    allBatchIds,
+    dateRef,
+    sectorId,
+    existingAttendanceExamIds,
+    rangeInfo = null,
+    lotesData = [],
+    customNamesMap = null,
+    attendanceContext = null
+}) => {
+    const allowedExamIds = new Set((existingAttendanceExamIds || []).filter(Boolean));
+    if (allowedExamIds.size === 0) {
+        return {
+            batch: null,
+            error: 'A consulta não retornou identificadores de exames elegíveis para consolidar os lotes existentes.'
+        };
+    }
+
+    const examToAttendanceId = attendanceContext?.examToAttendanceId || {};
+    const attendancesById = attendanceContext?.attendancesById || {};
+
+    const consolidatedAttendances = new globalThis.Map();
+    const matchedExamIds = new Set();
+    const participatingPendingIds = new Set();
+    const participatingPrintedIds = new Set();
+    let commonSectorName = 'Setor';
+
+    for (const bId of (allBatchIds || [])) {
+        const bData = (lotesData || []).find(l => l.id === bId);
+        if (!bData || !bData.document_snapshot) {
+            return {
+                batch: null,
+                error: 'Não foi possível carregar o conteúdo completo de um dos lotes existentes para consolidação.'
+            };
+        }
+
+        const snapInfo = typeof bData.document_snapshot === 'string'
+            ? JSON.parse(bData.document_snapshot)
+            : bData.document_snapshot;
+
+        if (snapInfo?.metadata?.reference_date && snapInfo.metadata.reference_date !== dateRef) continue;
+        if (snapInfo?.metadata?.sector?.id && snapInfo.metadata.sector.id !== sectorId) continue;
+        commonSectorName = snapInfo?.metadata?.sector?.name || bData.sector_name || commonSectorName;
+
+        const batchIsV2 = isProtocolBatch(bData, snapInfo);
+        const pats = Array.isArray(snapInfo?.patients) ? snapInfo.patients : [];
+        let batchContributed = false;
+
+        for (const pat of pats) {
+            const exams = Array.isArray(pat?.exams) ? pat.exams : [];
+            for (const ex of exams) {
+                const aeId = ex?.attendance_exam_id;
+                if (!aeId || !allowedExamIds.has(aeId)) {
+                    continue;
+                }
+
+                const resolvedAttendanceId = ex.attendance_id
+                    || (batchIsV2 ? pat.attendance_id : null)
+                    || examToAttendanceId[aeId]
+                    || null;
+
+                if (!resolvedAttendanceId) {
+                    return {
+                        batch: null,
+                        error: 'Não foi possível associar com segurança um dos exames solicitados ao respectivo atendimento.'
+                    };
+                }
+
+                const attRecord = attendancesById[resolvedAttendanceId] || null;
+                if (pat?.patient_id && attRecord?.patient_id && pat.patient_id !== attRecord.patient_id) {
+                    return {
+                        batch: null,
+                        error: 'Inconsistência detectada entre paciente e atendimento no lote existente. Consolidação interrompida por segurança.'
+                    };
+                }
+
+                const rawProtocol = ex.protocol_number
+                    || (batchIsV2 && pat.attendance_id === resolvedAttendanceId ? pat.protocol_number : null)
+                    || attRecord?.protocol_number
+                    || null;
+
+                const resolvedProtocol = typeof rawProtocol === 'string' && rawProtocol.trim() !== ''
+                    ? rawProtocol.trim()
+                    : null;
+
+                if (!resolvedProtocol) {
+                    return {
+                        batch: null,
+                        error: 'Não foi possível determinar com segurança o protocolo de um dos atendimentos nos lotes existentes.'
+                    };
+                }
+
+                const protoRef = parseOperationalReference(resolvedProtocol);
+                if (protoRef.kind !== 'FULL_PROTOCOL' && protoRef.kind !== 'SHORT_PROTOCOL') {
+                    return {
+                        batch: null,
+                        error: 'Um dos atendimentos nos lotes existentes possui formato de protocolo inválido para consolidação.'
+                    };
+                }
+
+                let resolvedOrigin = 'NÃO INFORMADO';
+                let resolvedDoctor = 'NÃO INFORMADO';
+                let resolvedObservations = null;
+                let resolvedCreatedAt = attRecord?.created_at || pat?.attendance_created_at || null;
+
+                if (batchIsV2 && pat.attendance_id === resolvedAttendanceId) {
+                    resolvedOrigin = pat.origin || 'NÃO INFORMADO';
+                    resolvedDoctor = pat.doctor || 'NÃO INFORMADO';
+                    resolvedObservations = typeof pat.observations === 'string' && pat.observations.trim() !== ''
+                        ? pat.observations.trim()
+                        : null;
+                } else if (attRecord) {
+                    resolvedOrigin = formatMapOrigin(attRecord.attendance_origin);
+                    resolvedDoctor = typeof attRecord.requesting_doctor === 'string' && attRecord.requesting_doctor.trim() !== ''
+                        ? attRecord.requesting_doctor.trim()
+                        : 'NÃO INFORMADO';
+                    resolvedObservations = typeof attRecord.observations === 'string' && attRecord.observations.trim() !== ''
+                        ? attRecord.observations.trim()
+                        : null;
+                } else {
+                    return {
+                        batch: null,
+                        error: 'Não foi possível isolar com segurança os dados clínicos do atendimento em lote histórico.'
+                    };
+                }
+
+                batchContributed = true;
+                matchedExamIds.add(aeId);
+
+                const resolvedName = resolvePatientDisplayName(pat, customNamesMap);
+
+                if (!consolidatedAttendances.has(resolvedAttendanceId)) {
+                    consolidatedAttendances.set(resolvedAttendanceId, {
+                        attendance_id: resolvedAttendanceId,
+                        attendance_ids: [resolvedAttendanceId],
+                        protocol_number: protoRef.canonicalProtocol,
+                        attendance_created_at: resolvedCreatedAt,
+                        patient_id: pat.patient_id || attRecord?.patient_id || null,
+                        code: pat.code ?? null,
+                        name: resolvedName,
+                        birth_date: pat.birth_date || null,
+                        age_at_generation: pat.age_at_generation || 'NÃO INFORMADO',
+                        sex: pat.sex || '',
+                        origin: resolvedOrigin,
+                        doctor: resolvedDoctor,
+                        observations: resolvedObservations,
+                        _hasSnapshotObservation: true,
+                        exams: new globalThis.Map()
+                    });
+                }
+
+                const consAtt = consolidatedAttendances.get(resolvedAttendanceId);
+                if (resolvedName) {
+                    consAtt.name = resolvedName;
+                }
+
+                const examToStore = {
+                    ...ex,
+                    attendance_id: resolvedAttendanceId,
+                    attendance_exam_id: aeId,
+                    protocol_number: protoRef.canonicalProtocol,
+                    _batch_generated_at: bData.generated_at
+                };
+
+                if (!consAtt.exams.has(aeId)) {
+                    consAtt.exams.set(aeId, examToStore);
+                } else {
+                    const existing = consAtt.exams.get(aeId);
+                    const existingParams = (existing.parameters || []).length;
+                    const newParams = (ex.parameters || []).length;
+                    const existingHist = (existing.parameters || []).reduce((acc, p) => acc + (p.history || []).length, 0);
+                    const newHist = (ex.parameters || []).reduce((acc, p) => acc + (p.history || []).length, 0);
+
+                    let shouldReplace = false;
+                    if (newParams > existingParams) {
+                        shouldReplace = true;
+                    } else if (newParams === existingParams) {
+                        if (newHist > existingHist) {
+                            shouldReplace = true;
+                        } else if (newHist === existingHist) {
+                            const existingDate = new Date(existing._batch_generated_at || 0).getTime();
+                            const newDate = new Date(bData.generated_at || 0).getTime();
+                            if (newDate > existingDate) {
+                                shouldReplace = true;
+                            }
+                        }
+                    }
+
+                    if (shouldReplace) {
+                        consAtt.exams.set(aeId, examToStore);
+                    }
+                }
+            }
+        }
+
+        if (batchContributed) {
+            if (bData.status === 'PENDING') participatingPendingIds.add(bId);
+            else if (bData.status === 'PRINTED') participatingPrintedIds.add(bId);
+        }
+    }
+
+    if (matchedExamIds.size !== allowedExamIds.size) {
+        return {
+            batch: null,
+            error: 'Não foi possível localizar com segurança todos os exames solicitados nos snapshots dos lotes existentes.'
+        };
+    }
+
+    const finalAttendances = [];
+    for (const consAtt of consolidatedAttendances.values()) {
+        const examsArray = Array.from(consAtt.exams.values()).sort((a, b) => {
+            const codeCmp = String(a.code || '').localeCompare(String(b.code || ''));
+            if (codeCmp !== 0) return codeCmp;
+            return String(a.attendance_exam_id || '').localeCompare(String(b.attendance_exam_id || ''));
+        });
+        if (examsArray.length > 0) {
+            finalAttendances.push({ ...consAtt, exams: examsArray });
+        }
+    }
+
+    if (finalAttendances.length === 0) {
+        return {
+            batch: null,
+            error: 'Nenhum exame elegível pôde ser consolidado para impressão.'
+        };
+    }
+
+    const sortedAttendances = prepareBlocksForRender({ patients: finalAttendances }, true);
+    const actualStartProto = sortedAttendances[0]?.protocol_number || null;
+    const actualEndProto = sortedAttendances[sortedAttendances.length - 1]?.protocol_number || null;
+    const effectiveStartProto = rangeInfo?.startProtocol || actualStartProto;
+    const effectiveEndProto = rangeInfo?.endProtocol || actualEndProto;
+
+    return {
+        error: null,
+        batch: {
+            id: 'VIRTUAL',
+            isVirtual: true,
+            snapshot_version: '2.0',
+            start_protocol: effectiveStartProto,
+            end_protocol: effectiveEndProto,
+            status: participatingPendingIds.size === 0 ? 'PRINTED' : 'PENDING',
+            participatingPendingIds: Array.from(participatingPendingIds),
+            participatingPrintedIds: Array.from(participatingPrintedIds),
+            document_snapshot: {
+                snapshot_version: '2.0',
+                metadata: {
+                    reference_date: dateRef,
+                    sector: { id: sectorId, name: commonSectorName },
+                    batch_id: 'CONSOLIDADO',
+                    protocol_range: {
+                        start: effectiveStartProto,
+                        end: effectiveEndProto,
+                        actual_start: actualStartProto,
+                        actual_end: actualEndProto,
+                        requested_start: rangeInfo?.startProtocol || null,
+                        requested_end: rangeInfo?.endProtocol || null,
+                        mode: rangeInfo?.hasRange ? 'RANGE' : 'ALL'
+                    }
+                },
+                patients: sortedAttendances
+            }
+        }
+    };
+};
+
+/**
+ * Constrói o documento HTML completo para impressão/reimpressão A4,
+ * suportando layout padrão e layout compacto de Urinálise, tanto em v2.0 (protocolo) quanto em v1.0 (legado).
+ */
+export const buildMapaPrintHtml = ({
+    lote,
+    snapshot,
+    displayName,
+    dataHoraImpressao,
+    originUrl = '',
+    customNamesMap = null,
+    notesByAttendanceId = {}
+}) => {
+    const useProtocolLayout = isProtocolBatch(lote, snapshot);
+
+    const cssStyles = `
+        @page { size: A4 portrait; margin: 10mm 12mm 12mm 12mm; }
+        html, body { width: 100%; margin: 0; padding: 0; }
+        * { box-sizing: border-box; }
+        .mapa-print-document {
+            width: 100%;
+            max-width: none;
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: Arial, Helvetica, sans-serif;
+            color: #333;
+            -webkit-print-color-adjust: exact;
+            print-color-adjust: exact;
+        }
+
+        .mapa-print-header-top {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            align-items: center;
+            gap: 16px;
+        }
+        .mapa-print-laboratorio-container {
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            gap: 2px;
+        }
+        .mapa-print-laboratorio-l1 {
+            font-size: 15px;
+            line-height: 1.1;
+            font-weight: 700;
+            color: #0f172a;
+            margin: 0;
+            text-transform: uppercase;
+        }
+        .mapa-print-laboratorio-l2 {
+            font-size: 12px;
+            line-height: 1.2;
+            font-weight: 500;
+            color: #475569;
+            margin: 0;
+        }
+        .mapa-print-logos {
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+            gap: 10px;
+            flex-shrink: 0;
+        }
+        .mapa-print-logo-prefeitura {
+            width: auto;
+            max-width: 105px;
+            max-height: 40px;
+            object-fit: contain;
+        }
+        .mapa-print-logo-laboratorio {
+            width: auto;
+            max-width: 36px;
+            max-height: 36px;
+            object-fit: contain;
+        }
+        .mapa-print-title-area {
+            text-align: center;
+            margin-top: 10px;
+            padding-bottom: 8px;
+            margin-bottom: 12px;
+            border-bottom: 1px solid #e2e8f0;
+        }
+        .mapa-print-title-area h1 {
+            margin: 0;
+            font-size: 18px;
+            line-height: 1.15;
+            font-weight: 700;
+            letter-spacing: 0.01em;
+            color: #0f172a;
+        }
+        .mapa-print-reference {
+            display: inline-block;
+            margin-top: 6px;
+            padding: 4px 12px;
+            font-size: 10px;
+            line-height: 1.2;
+            font-weight: 600;
+            color: #1e293b;
+            background-color: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 6px;
+        }
+
+        .patient-block {
+            margin-top: 14px;
+            break-inside: avoid;
+            page-break-inside: avoid;
+        }
+        .patient-header {
+            padding: 7px 9px;
+            font-size: 11px;
+            line-height: 1.3;
+            border: 1px solid #cbd5e1;
+            border-left: 3px solid #64748b;
+            font-weight: bold;
+            display: flex;
+            flex-direction: column;
+            align-items: flex-start;
+            gap: 4px;
+            background: #f8fafc;
+        }
+        .patient-id-line {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 4px 12px;
+            width: 100%;
+            color: #1e293b;
+            word-break: break-word;
+        }
+        .patient-primary-group {
+            min-width: 0;
+            word-break: break-word;
+        }
+        .protocol-highlight {
+            font-weight: 800;
+            font-size: 11.5px;
+            color: #0f172a;
+            letter-spacing: 0.01em;
+        }
+        .patient-code-secondary {
+            font-size: 9.5px;
+            font-weight: 500;
+            color: #64748b;
+            white-space: nowrap;
+        }
+        .patient-obs {
+            font-size: 10.5px;
+            line-height: 1.3;
+            color: #334155;
+            font-weight: 400;
+            width: 100%;
+            word-break: break-word;
+            overflow-wrap: anywhere;
+            white-space: normal;
+        }
+        .patient-obs strong {
+            font-weight: 700;
+            color: #1e293b;
+        }
+        
+        .lab-patient-exams { width: 100%; border-collapse: collapse; font-size: 11px; table-layout: fixed; }
+        .lab-patient-exams th { text-align: left; padding: 6px 9px; border-bottom: 1px solid #e2e8f0; font-size: 10px; }
+        .lab-patient-exams td { padding: 0 4px; border-bottom: 1px dotted #e2e8f0; vertical-align: top; }
+        
+        .col-ex-main { vertical-align: top; }
+        .col-ex-hist1 { width: 35mm; color: #64748b; font-size: 9px; padding-left: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-top: 8px; }
+        .col-ex-hist2 { width: 35mm; color: #64748b; font-size: 9px; padding-left: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-top: 8px; }
+        
+        .exam-row {
+            display: grid;
+            grid-template-columns: 62px minmax(0, 1fr);
+            column-gap: 12px;
+            padding: 8px 4px;
+            break-inside: avoid;
+            page-break-inside: avoid;
+        }
+        .exam-code {
+            font-size: 10px;
+            font-weight: 800;
+            white-space: nowrap;
+        }
+        .exam-name {
+            font-size: 11px;
+            line-height: 1.25;
+            font-weight: 600;
+            margin-bottom: 4px;
+        }
+        .parameter-row {
+            display: grid;
+            grid-template-columns: minmax(140px, auto) minmax(100px, 1fr);
+            align-items: end;
+            column-gap: 8px;
+            min-height: 17px;
+            font-size: 10px;
+        }
+        .parameter-line {
+            width: 100%;
+            min-width: 100px;
+            border-bottom: 1px solid #b8c5d3;
+        }
+        
+        .hist-row-container { display: flex; justify-content: flex-start; align-items: baseline; gap: 12px; margin-bottom: 4px; min-height: 14px; }
+        .hist-item { display: inline-block; white-space: nowrap; }
+        
+        .lab-paper-footer { margin-top: 30px; border-top: 1px solid #e2e8f0; padding-top: 5px; font-size: 9px; color: #94a3b8; display: flex; justify-content: space-between; }
+        
+        .lab-urinalise-compact { margin-bottom: 8px; padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; break-inside: avoid; page-break-inside: avoid; background: transparent; }
+        .lab-urinalise-header { display: flex; flex-direction: column; gap: 4px; background-color: #f8fafc; border-bottom: 1px solid #e2e8f0; padding: 6px 8px; margin: -6px -8px 6px -8px; border-radius: 5px 5px 0 0; box-sizing: border-box; }
+        .u-header-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 16px; align-items: baseline; }
+        .u-patient-identification { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+        .u-patient-demographics { display: flex; align-items: center; justify-content: flex-end; gap: 14px; flex-shrink: 0; white-space: nowrap; }
+        .u-code { font-weight: 600; font-size: 8.5px; color: #475569; white-space: nowrap; }
+        .u-protocol { font-weight: 800; font-size: 9.5px; color: #0f172a; white-space: nowrap; letter-spacing: 0.01em; }
+        .u-patient-code-sec { font-size: 8px; font-weight: 500; color: #64748b; white-space: nowrap; }
+        .u-name { font-weight: 700; font-size: 9.5px; color: #111827; white-space: normal; overflow-wrap: anywhere; }
+        .u-age, .u-sex { font-weight: 600; font-size: 9.5px; color: #111827; }
+        .u-header-sub { font-size: 8.5px; line-height: 1.25; color: #475569; display: flex; flex-wrap: wrap; gap: 8px; font-weight: 400; align-items: baseline; }
+        .u-header-obs { font-size: 8.5px; line-height: 1.25; color: #334155; font-weight: 400; width: 100%; word-break: break-word; overflow-wrap: anywhere; white-space: normal; }
+        .u-header-obs strong { font-weight: 700; color: #111827; }
+        .u-sep { color: #cbd5e1; }
+        .u-exam-title { font-weight: 700; font-size: 10.5px; text-align: center; margin-bottom: 6px; color: #111827; }
+        .u-exam-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 12px; row-gap: 4px; }
+        .u-param-item { display: flex; align-items: flex-end; font-size: 9px; color: #000; line-height: 1.1; }
+        .u-param-obs { grid-column: 1 / -1; margin-top: 2px; }
+        .u-param-label { margin-right: 4px; white-space: nowrap; }
+        .u-param-line { flex: 1; border-bottom: 1px solid #94a3b8; min-width: 20px; position: relative; top: -3px; }
+    `;
+
+    const renderHistItemHTML = (histArray, index) => {
+        if (!histArray || histArray.length <= index) return '';
+        const h = histArray[index];
+        if (!h) return '';
+        const rawVal = h.value_numeric !== null && h.value_numeric !== undefined && h.value_numeric !== ''
+            ? h.value_numeric
+            : (h.value_text || h.observation || '');
+        const val = String(rawVal).trim();
+        if (!val) return '';
+        let displayVal = val;
+        const numericMatch = displayVal.match(/^([<>]?\s*[\d.,]+)\s+[a-zA-Z/%µ].*$/);
+        if (numericMatch && numericMatch[1]) {
+            displayVal = numericMatch[1];
+        }
+        return `<span class="hist-item">${formatDate(h.date)} &rarr; ${escapeHtml(displayVal)}</span>`;
+    };
+
+    const sectorName = snapshot.metadata?.sector?.name || 'SETOR DESCONHECIDO';
+    const isHematologia = sectorName.trim().toUpperCase() === 'HEMATOLOGIA';
+    const isUrinalise = sectorName.trim().toUpperCase() === 'URINÁLISE' || sectorName.trim().toUpperCase() === 'URINALISE';
+
+    let bodyHtml = '';
+    const blocksToRender = prepareBlocksForRender(snapshot, useProtocolLayout);
+
+    blocksToRender.forEach(pat => {
+        const examesVisiveis = isHematologia
+            ? (pat.exams || []).filter(exam => String(exam.code || '').trim().toUpperCase() !== 'HEMO')
+            : (pat.exams || []);
+
+        if (examesVisiveis.length === 0) return;
+
+        const deduplicatedExams = deduplicateExamsForPrint(examesVisiveis);
+        const resolvedObs = resolveBlockObservation(pat, useProtocolLayout, notesByAttendanceId);
+        const resolvedName = resolvePatientDisplayName(pat, customNamesMap);
+        const protocolDisplay = formatProtocolDisplay(pat.protocol_number, 'Não informado');
+        const secondaryCode = pat?.code !== null && pat?.code !== undefined && String(pat.code).trim() !== ''
+            ? String(pat.code).trim()
+            : null;
+
+        if (isUrinalise) {
+            let examsHtml = '';
+            deduplicatedExams.forEach(ex => {
+                let gridHtml = '';
+                if (ex.parameters && ex.parameters.length > 0) {
+                    const col1Keys = ['VOLUME', 'DENSIDADE', 'CORPO', 'CETONICO', 'CETÔNICO', 'BILIRRUBINA', 'EPITELIAIS', 'HEMÁCIAS', 'HEMACIAS', 'CRISTAIS'];
+                    const col2Keys = ['COR', 'PH', 'GLICOSE', 'SANGUE', 'HEMOGLOBINA', 'FILAMENTO', 'BACTÉRIA', 'BACTERIA', 'LEVEDUR'];
+                    const getCol = (name) => {
+                        const n = String(name || '').toUpperCase();
+                        if (n.includes('OBSERVA')) return 4;
+                        if (col1Keys.some(k => n.includes(k))) return 1;
+                        if (col2Keys.some(k => n.includes(k))) return 2;
+                        return 3;
+                    };
+                    const col1 = [], col2 = [], col3 = [], obs = [];
+                    ex.parameters.forEach(p => {
+                        const c = getCol(p.name);
+                        if (c === 1) col1.push(p);
+                        else if (c === 2) col2.push(p);
+                        else if (c === 4) obs.push(p);
+                        else col3.push(p);
+                    });
+                    const maxRows = Math.max(col1.length, col2.length, col3.length);
+                    const sortedParams = [];
+                    for (let i = 0; i < maxRows; i++) {
+                        if (col1[i]) sortedParams.push({ ...col1[i] }); else sortedParams.push({ name: '', _empty: true });
+                        if (col2[i]) sortedParams.push({ ...col2[i] }); else sortedParams.push({ name: '', _empty: true });
+                        if (col3[i]) sortedParams.push({ ...col3[i] }); else sortedParams.push({ name: '', _empty: true });
+                    }
+                    sortedParams.push(...obs);
+
+                    sortedParams.forEach((p) => {
+                        if (p._empty) {
+                            gridHtml += `<div style="visibility: hidden"></div>`;
+                            return;
+                        }
+                        const isObs = String(p.name || '').toUpperCase().includes('OBSERVA');
+                        gridHtml += `
+                            <div class="u-param-item ${isObs ? 'u-param-obs' : ''}">
+                                <span class="u-param-label">${escapeHtml(p.name)}:</span>
+                                <div class="u-param-line"></div>
+                            </div>
+                        `;
+                    });
+                } else {
+                    gridHtml += `
+                        <div class="u-param-item u-param-obs">
+                            <span class="u-param-label">Resultado:</span>
+                            <div class="u-param-line"></div>
+                        </div>
+                    `;
+                }
+
+                examsHtml += `
+                    <div class="lab-urinalise-exam">
+                        <div class="u-exam-title">${escapeHtml(ex.name).toUpperCase()}</div>
+                        <div class="u-exam-grid">
+                            ${gridHtml}
+                        </div>
+                    </div>
+                `;
+            });
+
+            if (useProtocolLayout) {
+                bodyHtml += `
+                    <div class="lab-urinalise-compact">
+                        <div class="lab-urinalise-header">
+                            <div class="u-header-main">
+                                <div class="u-patient-identification">
+                                    <span class="u-protocol">PROT. ${escapeHtml(protocolDisplay)}</span>
+                                    <span class="u-name">${escapeHtml(resolvedName)}</span>
+                                </div>
+                                <div class="u-patient-demographics">
+                                    <span class="u-age">${escapeHtml(pat.age_at_generation)}</span>
+                                    <span class="u-sex">${escapeHtml(pat.sex)}</span>
+                                </div>
+                            </div>
+                            <div class="u-header-sub">
+                                ${secondaryCode ? `<span class="u-patient-code-sec">Cód. Pac.: ${escapeHtml(secondaryCode)}</span><span class="u-sep">|</span>` : ''}
+                                <span>Origem: ${escapeHtml(pat.origin)}</span>
+                                <span class="u-sep">|</span>
+                                <span>Médico: ${escapeHtml(pat.doctor || 'NÃO INFORMADO')}</span>
+                            </div>
+                            ${resolvedObs ? `
+                            <div class="u-header-obs">
+                                <strong>Observação:</strong> ${escapeHtml(resolvedObs)}
+                            </div>
+                            ` : ''}
+                        </div>
+                        ${examsHtml}
+                    </div>
+                `;
+            } else {
+                bodyHtml += `
+                    <div class="lab-urinalise-compact">
+                        <div class="lab-urinalise-header">
+                            <div class="u-header-main">
+                                <div class="u-patient-identification">
+                                    <span class="u-code">CÓD. ${escapeHtml(pat.code)}</span>
+                                    <span class="u-name">${escapeHtml(resolvedName)}</span>
+                                </div>
+                                <div class="u-patient-demographics">
+                                    <span class="u-age">${escapeHtml(pat.age_at_generation)}</span>
+                                    <span class="u-sex">${escapeHtml(pat.sex)}</span>
+                                </div>
+                            </div>
+                            <div class="u-header-sub">
+                                <span>Origem: ${escapeHtml(pat.origin)}</span>
+                                <span class="u-sep">|</span>
+                                <span>Médico: ${escapeHtml(pat.doctor || 'NÃO INFORMADO')}</span>
+                            </div>
+                            ${resolvedObs ? `
+                            <div class="u-header-obs">
+                                <strong>Observação:</strong> ${escapeHtml(resolvedObs)}
+                            </div>
+                            ` : ''}
+                        </div>
+                        ${examsHtml}
+                    </div>
+                `;
+            }
+        } else {
+            let examsRows = '';
+            deduplicatedExams.forEach(ex => {
+                let paramsHtml = '';
+                let hist1Html = '';
+                let hist2Html = '';
+
+                if (ex.parameters && ex.parameters.length > 0) {
+                    ex.parameters.forEach(p => {
+                        paramsHtml += `
+                            <div class="parameter-row">
+                                <span>${escapeHtml(p.name || ':')}</span>
+                                <div class="parameter-line"></div>
+                            </div>
+                        `;
+                        hist1Html += `<div class="hist-row-container">${renderHistItemHTML(p.history, 0)}</div>`;
+                        hist2Html += `<div class="hist-row-container">${renderHistItemHTML(p.history, 1)}</div>`;
+                    });
+                } else {
+                    paramsHtml = `
+                        <div class="parameter-row">
+                            <span>:</span>
+                            <div class="parameter-line"></div>
+                        </div>
+                    `;
+                    hist1Html = `<div class="hist-row-container">${renderHistItemHTML(ex.history, 0)}</div>`;
+                    hist2Html = `<div class="hist-row-container">${renderHistItemHTML(ex.history, 1)}</div>`;
+                }
+
+                examsRows += `
+                    <tr>
+                        <td class="col-ex-main">
+                            <div class="exam-row">
+                                <div class="exam-code">${escapeHtml(ex.code)}</div>
+                                <div>
+                                    <div class="exam-name">${escapeHtml(ex.name)}</div>
+                                    <div>${paramsHtml}</div>
+                                </div>
+                            </div>
+                        </td>
+                        <td class="col-ex-hist1">${hist1Html}</td>
+                        <td class="col-ex-hist2">${hist2Html}</td>
+                    </tr>
+                `;
+            });
+
+            const identificationHeaderHtml = useProtocolLayout
+                ? `
+                    <div class="patient-id-line">
+                        <div class="patient-primary-group">
+                            <span class="protocol-highlight">PROT. ${escapeHtml(protocolDisplay)}</span> — <span>${escapeHtml(resolvedName)}</span>
+                        </div>
+                        ${secondaryCode ? `<span class="patient-code-secondary">Cód. Pac.: ${escapeHtml(secondaryCode)}</span>` : ''}
+                    </div>
+                `
+                : `
+                    <div style="word-break: break-word; color: #1e293b; width: 100%;">
+                        <span style="font-weight: 800;">CÓD. ${escapeHtml(pat.code)}</span> — <span>${escapeHtml(resolvedName)}</span>
+                    </div>
+                `;
+
+            bodyHtml += `
+                <div class="patient-block">
+                    <div class="patient-header">
+                        ${identificationHeaderHtml}
+                        <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center; color: #475569; width: 100%;">
+                            <span>${escapeHtml(pat.age_at_generation)}</span>
+                            <span style="color: #94a3b8;">|</span>
+                            <span>${escapeHtml(pat.sex)}</span>
+                            <span style="color: #94a3b8;">|</span>
+                            <span>Origem: ${escapeHtml(pat.origin)}</span>
+                            <span style="color: #94a3b8;">|</span>
+                            <span>Médico: ${escapeHtml(pat.doctor || 'NÃO INFORMADO')}</span>
+                        </div>
+                        ${resolvedObs ? `
+                        <div class="patient-obs">
+                            <strong>Observação:</strong> ${escapeHtml(resolvedObs)}
+                        </div>
+                        ` : ''}
+                    </div>
+                    <table class="lab-patient-exams">
+                        ${examsRows}
+                    </table>
+                </div>
+            `;
+        }
+    });
+
+    const logoPrefSrc = originUrl ? new URL('/logo-prefeitura-pb.jpg', originUrl).href : '/logo-prefeitura-pb.jpg';
+    const logoLabSrc = originUrl ? new URL('/logo-laboratorio-pb.jpg', originUrl).href : '/logo-laboratorio-pb.jpg';
+
+    return `
+        <!DOCTYPE html>
+        <html lang="pt-BR">
+        <head>
+            <meta charset="UTF-8">
+            <title>Mapa Coletivo - ${escapeHtml(sectorName)}</title>
+            <style>${cssStyles}</style>
+        </head>
+        <body>
+          <div class="mapa-print-document">
+            <header class="mapa-print-header">
+                <div class="mapa-print-header-top">
+                    <div class="mapa-print-laboratorio-container">
+                        <div class="mapa-print-laboratorio-l1">LABORATÓRIO MUNICIPAL</div>
+                        <div class="mapa-print-laboratorio-l2">Lindoberg Cândido de Souza</div>
+                    </div>
+                    <div class="mapa-print-logos">
+                        <img src="${logoPrefSrc}" alt="Prefeitura" class="mapa-print-logo-prefeitura">
+                        <img src="${logoLabSrc}" alt="Laboratório" class="mapa-print-logo-laboratorio">
+                    </div>
+                </div>
+                <div class="mapa-print-title-area">
+                    <h1>MAPA DE TRABALHO COLETIVO</h1>
+                    <div class="mapa-print-reference">SETOR: ${escapeHtml(sectorName).toUpperCase()} | DATA REF: ${formatDate(snapshot.metadata?.reference_date)}</div>
+                </div>
+            </header>
+            ${bodyHtml}
+            <div class="lab-paper-footer">
+                <p>Impresso por: ${escapeHtml(displayName)} em ${escapeHtml(dataHoraImpressao)}</p>
+                <p>Gestão 360 - Lote: ${escapeHtml(snapshot.metadata?.batch_id)}</p>
+            </div>
+          </div>
+        </body>
+        </html>
+    `;
+};
+
+// ============================================================================
+// Componente Principal
+// ============================================================================
 
 const LaboratorioMapas = () => {
     const todayDate = new Date().toISOString().split('T')[0];
@@ -27,8 +1157,8 @@ const LaboratorioMapas = () => {
     const [filters, setFilters] = useState({ 
         data: todayDate, 
         setor: '', 
-        codigoInicial: '', 
-        codigoFinal: '' 
+        protocoloInicial: '', 
+        protocoloFinal: '' 
     });
 
     const [listFilterState, setListFilterState] = useState('TODOS');
@@ -41,7 +1171,7 @@ const LaboratorioMapas = () => {
     const [lotes, setLotes] = useState([]);
     const [selectedLoteId, setSelectedLoteId] = useState(null);
     const [pendingAutoPrintBatchId, setPendingAutoPrintBatchId] = useState(null);
-    const [patientNotesMap, setPatientNotesMap] = useState({});
+    const [attendanceNotesById, setAttendanceNotesById] = useState({});
     const [patientNamesById, setPatientNamesById] = useState({});
     
     const [loadingList, setLoadingList] = useState(false);
@@ -56,8 +1186,8 @@ const LaboratorioMapas = () => {
 
     const previewRef = useRef(null);
     const dataRef = useRef(null);
-    const codigoInicialRef = useRef(null);
-    const codigoFinalRef = useRef(null);
+    const protocoloInicialRef = useRef(null);
+    const protocoloFinalRef = useRef(null);
     const gerarBtnRef = useRef(null);
     const setorInputRef = useRef(null);
 
@@ -70,13 +1200,12 @@ const LaboratorioMapas = () => {
         const fetchSectores = async () => {
             if (!currentTenantId) return;
             try {
-                const { data } = await supabase.from('lab_exam_sectors').select('id, name').eq('tenant_id', currentTenantId).order('name');
+                const { data } = await supabase.from('lab_exam_sectors').select('id, name, code').eq('tenant_id', currentTenantId).order('name');
                 if (data) setSectoresOptions(data);
             } catch (err) {
                 console.error('Erro ao buscar setores', err);
             }
         };
-        fetchSectores();
         fetchSectores();
         carregarLotes();
         laboratorioMapasService.carregarEstatisticas(currentTenantId).then(setEstatisticas);
@@ -105,71 +1234,53 @@ const LaboratorioMapas = () => {
         }
     }, [showSectorOptions]);
 
+    // Hidrata metadados auxiliares em memória (nomes atuais e, apenas para snapshots 1.0, observações por attendance_id)
+    const hydrateAuxiliaryBatchData = async (loteObj, rawSnapshot) => {
+        if (!currentTenantId || !rawSnapshot) return;
+        try {
+            const snap = typeof rawSnapshot === 'string' ? JSON.parse(rawSnapshot) : rawSnapshot;
+            if (!snap || !Array.isArray(snap.patients) || snap.patients.length === 0) return;
+
+            const patientIds = [...new Set(snap.patients.map(p => p?.patient_id).filter(Boolean))];
+            const isV2 = isProtocolBatch(loteObj, snap);
+
+            const legacyAttendanceIds = [];
+            if (!isV2) {
+                for (const pat of snap.patients) {
+                    if (pat?.attendance_id) {
+                        legacyAttendanceIds.push(pat.attendance_id);
+                    } else if (Array.isArray(pat?.attendance_ids) && pat.attendance_ids.length === 1 && pat.attendance_ids[0]) {
+                        legacyAttendanceIds.push(pat.attendance_ids[0]);
+                    }
+                }
+            }
+
+            const [notesByAtt, namesById] = await Promise.all([
+                legacyAttendanceIds.length > 0
+                    ? laboratorioMapasService.buscarObservacoesPorAtendimentos(currentTenantId, legacyAttendanceIds)
+                    : Promise.resolve({}),
+                patientIds.length > 0
+                    ? laboratorioMapasService.buscarNomesPacientesPorIds(currentTenantId, patientIds)
+                    : Promise.resolve({})
+            ]);
+
+            if (notesByAtt && Object.keys(notesByAtt).length > 0) {
+                setAttendanceNotesById(prev => ({ ...prev, ...notesByAtt }));
+            }
+            if (namesById && Object.keys(namesById).length > 0) {
+                setPatientNamesById(prev => ({ ...prev, ...namesById }));
+            }
+        } catch (error) {
+            console.error('[Mapas] Erro ao carregar metadados auxiliares do lote:', error);
+        }
+    };
+
     useEffect(() => {
-        const fetchNotes = async () => {
-            if (!selectedLoteId || !currentTenantId) {
-                setPatientNotesMap({});
-                return;
-            }
-            const lote = lotes.find(l => l.id === selectedLoteId);
-            if (!lote || !lote.document_snapshot) {
-                setPatientNotesMap({});
-                return;
-            }
-            try {
-                const snap = typeof lote.document_snapshot === 'string' ? JSON.parse(lote.document_snapshot) : lote.document_snapshot;
-                if (!snap || !snap.patients || snap.patients.length === 0) {
-                    setPatientNotesMap({});
-                    return;
-                }
-
-                const patientIds = [...new Set(snap.patients.map(p => p?.patient_id).filter(Boolean))];
-                const [{ byCode }, namesById] = await Promise.all([
-                    laboratorioMapasService.buscarObservacoesDoLote(
-                        currentTenantId,
-                        selectedLoteId,
-                        snap,
-                        lote.reference_date
-                    ),
-                    laboratorioMapasService.buscarNomesPacientesPorIds(currentTenantId, patientIds)
-                ]);
-                setPatientNotesMap(byCode || {});
-                if (namesById && Object.keys(namesById).length > 0) {
-                    setPatientNamesById(prev => ({ ...prev, ...namesById }));
-                }
-            } catch (error) {
-                console.error("[Mapas] Erro ao buscar observações dos atendimentos do lote:", error);
-            }
-        };
-        fetchNotes();
+        if (!selectedLoteId || !currentTenantId) return;
+        const lote = lotes.find(l => l.id === selectedLoteId);
+        if (!lote || !lote.document_snapshot) return;
+        hydrateAuxiliaryBatchData(lote, lote.document_snapshot);
     }, [selectedLoteId, lotes, currentTenantId]);
-
-    const getPatientName = (pat, customNamesMap = null) => {
-        const pId = pat?.patient_id;
-        const namesMap = customNamesMap || patientNamesById;
-        const resolved = pId && namesMap ? namesMap[pId] : null;
-        if (typeof resolved === 'string' && resolved.trim() !== '') {
-            return resolved.trim();
-        }
-        return pat?.name || '';
-    };
-
-    const getPatientObservation = (pat) => {
-        const lookupCode = pat?.code ? String(pat.code).trim() : '';
-        const candidates = [
-            pat?.observations,
-            lookupCode ? patientNotesMap[lookupCode] : null,
-            pat?.observation,
-            pat?.obs,
-            pat?.observacao
-        ];
-        for (const c of candidates) {
-            if (typeof c === 'string' && c.trim() !== '') {
-                return c.trim();
-            }
-        }
-        return '';
-    };
 
     const normalizeString = (str) => {
         if (!str) return '';
@@ -188,7 +1299,7 @@ const LaboratorioMapas = () => {
         setSectorSearchText(sec.code ? `${sec.code} - ${sec.name}` : sec.name);
         setShowSectorOptions(false);
         requestAnimationFrame(() => {
-            if (codigoInicialRef.current) codigoInicialRef.current.focus();
+            if (protocoloInicialRef.current) protocoloInicialRef.current.focus();
         });
     };
 
@@ -229,7 +1340,9 @@ const LaboratorioMapas = () => {
             try {
                 const detalhes = await laboratorioMapasService.buscarDetalhesLote(currentTenantId, id);
                 if (detalhes && detalhes.document_snapshot) {
-                    setLotes(listaAtual => listaAtual.map(l => l.id === id ? { ...l, document_snapshot: detalhes.document_snapshot } : l));
+                    const mergedLote = { ...(loteExistente || {}), ...detalhes };
+                    await hydrateAuxiliaryBatchData(mergedLote, detalhes.document_snapshot);
+                    setLotes(listaAtual => listaAtual.map(l => l.id === id ? { ...l, ...detalhes } : l));
                 }
             } catch (err) {
                 console.error('Erro ao buscar detalhes do lote', err);
@@ -238,174 +1351,46 @@ const LaboratorioMapas = () => {
             }
         }
     };
-    const buildConsolidatedBatch = (allBatchIds, dateRef, sectorId, startCodeStr, endCodeStr, lotesData, customNamesMap = null) => {
-        const startCode = startCodeStr ? BigInt(startCodeStr) : null;
-        const endCode = endCodeStr ? BigInt(endCodeStr) : null;
-        
-        let consolidatedPatients = new globalThis.Map();
-        let participatingPendingIds = new Set();
-        let participatingPrintedIds = new Set();
-        let commonSectorName = 'Setor';
-
-        for (const bId of allBatchIds) {
-            const bData = lotesData.find(l => l.id === bId);
-            if (!bData) continue;
-            
-            const snapInfo = typeof bData.document_snapshot === 'string' ? JSON.parse(bData.document_snapshot) : (bData.document_snapshot || {});
-            
-            if (snapInfo?.metadata?.reference_date !== dateRef) continue;
-            if (snapInfo?.metadata?.sector?.id !== sectorId) continue;
-            commonSectorName = snapInfo?.metadata?.sector?.name || commonSectorName;
-            
-            const pats = snapInfo.patients || [];
-            let batchContributed = false;
-
-            for (const pat of pats) {
-                const pCode = pat.code ? BigInt(pat.code) : null;
-                if (startCode !== null && pCode !== null && pCode < startCode) continue;
-                if (endCode !== null && pCode !== null && pCode > endCode) continue;
-
-                batchContributed = true;
-                
-                const resolvedName = getPatientName(pat, customNamesMap);
-                const pKey = pat.patient_id || `${currentTenantId}_${pat.code}`;
-                if (!consolidatedPatients.has(pKey)) {
-                    consolidatedPatients.set(pKey, { ...pat, name: resolvedName, exams: new globalThis.Map() });
-                }
-                
-                const consPat = consolidatedPatients.get(pKey);
-                if (resolvedName) {
-                    consPat.name = resolvedName;
-                }
-                if (!consPat.observations && pat.observations) {
-                    consPat.observations = pat.observations;
-                }
-                for (const ex of (pat.exams || [])) {
-                    const normalize = (str) => (str || '').toString().trim().toUpperCase();
-                    const exKey = ex.exam_id || `${normalize(ex.code)}::${normalize(ex.name)}`;
-                    
-                    const examToStore = { ...ex, _batch_generated_at: bData.generated_at };
-                    
-                    if (!consPat.exams.has(exKey)) {
-                        consPat.exams.set(exKey, examToStore);
-                    } else {
-                        const existing = consPat.exams.get(exKey);
-                        const existingParams = (existing.parameters || []).length;
-                        const newParams = (ex.parameters || []).length;
-                        
-                        const existingHist = (existing.parameters || []).reduce((acc, p) => acc + (p.history || []).length, 0);
-                        const newHist = (ex.parameters || []).reduce((acc, p) => acc + (p.history || []).length, 0);
-                        
-                        let shouldReplace = false;
-                        if (newParams > existingParams) {
-                            shouldReplace = true;
-                        } else if (newParams === existingParams) {
-                            if (newHist > existingHist) {
-                                shouldReplace = true;
-                            } else if (newHist === existingHist) {
-                                const existingDate = new Date(existing._batch_generated_at || 0).getTime();
-                                const newDate = new Date(bData.generated_at || 0).getTime();
-                                if (newDate > existingDate) {
-                                    shouldReplace = true;
-                                }
-                            }
-                        }
-                        
-                        if (shouldReplace) {
-                            consPat.exams.set(exKey, examToStore);
-                        }
-                    }
-                }
-            }
-
-            if (batchContributed) {
-                if (bData.status === 'PENDING') participatingPendingIds.add(bId);
-                else if (bData.status === 'PRINTED') participatingPrintedIds.add(bId);
-            }
-        }
-        
-        let finalPatients = [];
-        for (const [pKey, pat] of consolidatedPatients.entries()) {
-            const examsArray = Array.from(pat.exams.values());
-            if (examsArray.length > 0) {
-                finalPatients.push({ ...pat, exams: examsArray });
-            }
-        }
-        
-        if (finalPatients.length === 0) return null;
-
-        finalPatients.sort((a, b) => {
-            const codeA = a.code ? BigInt(a.code) : 0n;
-            const codeB = b.code ? BigInt(b.code) : 0n;
-            return codeA < codeB ? -1 : codeA > codeB ? 1 : 0;
-        });
-
-        return {
-            id: 'VIRTUAL',
-            isVirtual: true,
-            status: participatingPendingIds.size === 0 ? 'PRINTED' : 'PENDING',
-            participatingPendingIds: Array.from(participatingPendingIds),
-            participatingPrintedIds: Array.from(participatingPrintedIds),
-            document_snapshot: {
-                metadata: {
-                    reference_date: dateRef,
-                    sector: { id: sectorId, name: commonSectorName },
-                    batch_id: 'CONSOLIDADO',
-                    code_range: { start: startCodeStr, end: endCodeStr }
-                },
-                patients: finalPatients
-            }
-        };
-    };
-
 
     const handleGerarLote = async () => {
         if (!currentTenantId) return;
 
-        // Validações locais
         if (!filters.data) return showToast('Informe a data.', 'warning');
         if (!filters.setor) return showToast('Selecione um setor.', 'warning');
         
-        const hasStart = !!filters.codigoInicial;
-        const hasEnd = !!filters.codigoFinal;
+        const rangeValidation = resolveProtocolRangeFilters(
+            filters.protocoloInicial,
+            filters.protocoloFinal,
+            filters.data
+        );
 
-        if ((hasStart && !hasEnd) || (!hasStart && hasEnd)) {
-            return showToast('Preencha os dois códigos ou deixe ambos em branco para gerar todos os pacientes.', 'warning');
-        }
-
-        if (hasStart && hasEnd) {
-            if (!/^\d+$/.test(filters.codigoInicial) || !/^\d+$/.test(filters.codigoFinal)) {
-                return showToast('Os códigos devem conter somente números.', 'warning');
-            }
-            if (BigInt(filters.codigoInicial) > BigInt(filters.codigoFinal)) {
-                return showToast('O código inicial não pode ser maior que o código final.', 'warning');
-            }
+        if (!rangeValidation.valid) {
+            return showToast(rangeValidation.error, 'warning');
         }
 
         setLoadingGen(true);
         try {
-            let response;
-            if (hasStart && hasEnd) {
-                response = await laboratorioMapasService.gerarLoteColetivo({
-                    tenantId: currentTenantId,
-                    referenceDate: filters.data,
-                    sectorId: filters.setor,
-                    startCode: filters.codigoInicial,
-                    endCode: filters.codigoFinal
-                });
-            } else {
-                response = await laboratorioMapasService.gerarLoteColetivoTodos({
-                    tenantId: currentTenantId,
-                    referenceDate: filters.data,
-                    sectorId: filters.setor
-                });
-            }
+            const response = await laboratorioMapasService.gerarLotePorProtocolo({
+                tenantId: currentTenantId,
+                referenceDate: filters.data,
+                sectorId: filters.setor,
+                startProtocol: rangeValidation.startProtocol,
+                endProtocol: rangeValidation.endProtocol
+            });
 
-            // Lidar com o retorno mapeado da RPC
-            const { state, batch, pending_batch_ids, printed_batch_ids } = response || {};
+            const {
+                state,
+                batch,
+                pending_batch_ids,
+                printed_batch_ids,
+                existing_attendance_exam_ids
+            } = response || {};
 
             if (state === 'NO_RESULTS') {
-                showToast('Nenhum exame foi encontrado para a data, o setor e a faixa de códigos informados.', 'warning');
+                const msg = rangeValidation.hasRange
+                    ? 'Nenhum exame foi encontrado para a data, o setor e a faixa de protocolos informados.'
+                    : 'Nenhum exame foi encontrado para a data e o setor informados.';
+                showToast(msg, 'warning');
             } else if (state === 'BATCH_CREATED') {
                 showToast('Lote coletivo gerado com sucesso.', 'success');
                 if (batch && batch.id) {
@@ -417,55 +1402,109 @@ const LaboratorioMapas = () => {
                     setPendingAutoPrintBatchId(batch.id);
                 }
                 await carregarLotes(batch?.id);
+                laboratorioMapasService.carregarEstatisticas(currentTenantId).then(setEstatisticas);
             } else if (['EXISTING_PENDING_BATCHES', 'EXISTING_PRINTED_BATCHES', 'EXISTING_PENDING_AND_PRINTED_BATCHES'].includes(state)) {
                 const pIds = pending_batch_ids || [];
                 const prIds = printed_batch_ids || [];
-                const allIds = [...pIds, ...prIds];
+                const allIds = [...new Set([...pIds, ...prIds].filter(Boolean))];
+                const examIdsToConsolidate = Array.isArray(existing_attendance_exam_ids)
+                    ? existing_attendance_exam_ids.filter(Boolean)
+                    : [];
+
+                if (examIdsToConsolidate.length === 0) {
+                    showToast('Não foi possível identificar com segurança os exames elegíveis nos lotes existentes.', 'warning');
+                    return;
+                }
                 
-                // Carregar lotes e buscar snapshots faltantes para montar o consolidado
-                let dataLotes = await laboratorioMapasService.listarLotes(currentTenantId) || [];
+                // Carregar lotes e buscar snapshots faltantes sem modificar nenhum registro no banco
+                const dataLotes = (await laboratorioMapasService.listarLotes(currentTenantId)) || [];
+                const cachedById = new globalThis.Map(
+                    (lotes || []).filter(l => l.document_snapshot).map(l => [l.id, l.document_snapshot])
+                );
+
+                for (const item of dataLotes) {
+                    if (!item.document_snapshot && cachedById.has(item.id)) {
+                        item.document_snapshot = cachedById.get(item.id);
+                    }
+                }
                 
-                // Buscar detalhes dos lotes necessários
-                const promessas = allIds.map(async (id) => {
-                    const loteExistente = dataLotes.find(l => l.id === id);
-                    if (loteExistente && !loteExistente.document_snapshot) {
-                        try {
-                            const detalhes = await laboratorioMapasService.buscarDetalhesLote(currentTenantId, id);
-                            if (detalhes && detalhes.document_snapshot) {
-                                loteExistente.document_snapshot = detalhes.document_snapshot;
+                await Promise.all(allIds.map(async (id) => {
+                    let loteAlvo = dataLotes.find(l => l.id === id);
+                    if (!loteAlvo || !loteAlvo.document_snapshot) {
+                        const detalhes = await laboratorioMapasService.buscarDetalhesLote(currentTenantId, id);
+                        if (detalhes) {
+                            if (loteAlvo) {
+                                Object.assign(loteAlvo, detalhes);
+                            } else {
+                                dataLotes.push(detalhes);
                             }
-                        } catch (err) {
-                            console.error('Erro ao buscar detalhes do lote', err);
                         }
                     }
-                });
-                await Promise.all(promessas);
+                }));
 
                 setLotes(dataLotes);
 
+                // Verificar se algum lote participante é v1.0 ou não traz protocolo/atendimento completo em memória
+                let requiresAttendanceLookup = false;
                 const consolidatedPatientIds = [];
+
                 for (const id of allIds) {
-                    const bObj = (dataLotes || []).find(l => l.id === id);
-                    if (!bObj?.document_snapshot) continue;
-                    const sObj = typeof bObj.document_snapshot === 'string' ? JSON.parse(bObj.document_snapshot) : bObj.document_snapshot;
+                    const bObj = dataLotes.find(l => l.id === id);
+                    if (!bObj?.document_snapshot) {
+                        requiresAttendanceLookup = true;
+                        continue;
+                    }
+                    const sObj = typeof bObj.document_snapshot === 'string'
+                        ? JSON.parse(bObj.document_snapshot)
+                        : bObj.document_snapshot;
+
+                    if (!isProtocolBatch(bObj, sObj)) {
+                        requiresAttendanceLookup = true;
+                    }
+
                     for (const p of (sObj?.patients || [])) {
                         if (p?.patient_id) consolidatedPatientIds.push(p.patient_id);
+                        for (const ex of (p?.exams || [])) {
+                            if (examIdsToConsolidate.includes(ex?.attendance_exam_id)) {
+                                if (!ex?.attendance_id || (!ex?.protocol_number && !p?.protocol_number)) {
+                                    requiresAttendanceLookup = true;
+                                }
+                            }
+                        }
                     }
                 }
-                const namesById = await laboratorioMapasService.buscarNomesPacientesPorIds(currentTenantId, consolidatedPatientIds);
+
+                const [namesById, attendanceContext] = await Promise.all([
+                    laboratorioMapasService.buscarNomesPacientesPorIds(currentTenantId, consolidatedPatientIds),
+                    requiresAttendanceLookup
+                        ? laboratorioMapasService.resolverContextoAtendimentosPorExames(currentTenantId, examIdsToConsolidate)
+                        : Promise.resolve({ examToAttendanceId: {}, attendancesById: {} })
+                ]);
+
                 const mergedNamesMap = { ...patientNamesById, ...(namesById || {}) };
                 if (namesById && Object.keys(namesById).length > 0) {
                     setPatientNamesById(prev => ({ ...prev, ...namesById }));
                 }
 
-                const vLote = buildConsolidatedBatch(allIds, filters.data, filters.setor, filters.codigoInicial, filters.codigoFinal, dataLotes || [], mergedNamesMap);
+                const { batch: vLote, error: consolidationError } = consolidateMapBatchesByProtocol({
+                    allBatchIds: allIds,
+                    dateRef: filters.data,
+                    sectorId: filters.setor,
+                    existingAttendanceExamIds: examIdsToConsolidate,
+                    rangeInfo: rangeValidation,
+                    lotesData: dataLotes,
+                    customNamesMap: mergedNamesMap,
+                    attendanceContext
+                });
                 
                 if (vLote) {
                     showToast('Mapa existente localizado e preparado para impressão.', 'success');
-                    // Chama impressão direta enviando o lote virtual (só memória)
                     handleImprimirDocumento(vLote, mergedNamesMap);
                 } else {
-                    showToast('Não foi possível montar a impressão dos lotes encontrados com o recorte solicitado. (Possível divergência de filtros).', 'warning');
+                    showToast(
+                        consolidationError || 'Não foi possível montar a impressão consolidada com segurança para os protocolos solicitados.',
+                        'warning'
+                    );
                 }
             } else {
                 throw new Error("Não foi possível gerar o lote coletivo.");
@@ -478,66 +1517,6 @@ const LaboratorioMapas = () => {
         } finally {
             setLoadingGen(false);
         }
-    };
-
-    const deduplicateExamsForPrint = (exams) => {
-        if (!exams || !exams.length) return [];
-        const examMap = new Map();
-        const normalize = (str) => (str || '').toString().trim().toUpperCase();
-
-        const mergeHistories = (hist1, hist2) => {
-            const combined = [...(hist1 || []), ...(hist2 || [])];
-            const unique = [];
-            const seen = new Set();
-            combined.forEach(h => {
-                if (!h || (!h.value_numeric && !h.value_text && !h.observation)) return;
-                const key = `${h.date}_${h.value_numeric || h.value_text || h.observation}`;
-                if (!seen.has(key)) {
-                    seen.add(key);
-                    unique.push(h);
-                }
-            });
-            return unique.sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 2).reverse();
-        };
-
-        exams.forEach(ex => {
-            const exKey = ex.exam_id || `${normalize(ex.code)}::${normalize(ex.name)}`;
-            
-            if (!examMap.has(exKey)) {
-                const cleanEx = { ...ex };
-                if (cleanEx.parameters && cleanEx.parameters.length > 0) {
-                    cleanEx.parameters = cleanEx.parameters.map(p => ({ ...p, history: mergeHistories(p.history, []) }));
-                } else {
-                    cleanEx.history = mergeHistories(cleanEx.history, []);
-                }
-                examMap.set(exKey, cleanEx);
-            } else {
-                const existing = examMap.get(exKey);
-                const existingParams = existing.parameters || [];
-                const newParams = ex.parameters || [];
-                
-                let base = existing;
-                let other = ex;
-                
-                if (newParams.length > existingParams.length) {
-                    base = ex;
-                    other = existing;
-                }
-                
-                const merged = { ...base };
-                if (merged.parameters && merged.parameters.length > 0) {
-                    merged.parameters = merged.parameters.map((p, pIdx) => {
-                        const otherP = (other.parameters || [])[pIdx];
-                        return { ...p, history: mergeHistories(p.history, otherP?.history) };
-                    });
-                } else {
-                    merged.history = mergeHistories(merged.history, other.history);
-                }
-                examMap.set(exKey, merged);
-            }
-        });
-
-        return Array.from(examMap.values());
     };
 
     const handleImprimirDocumento = (lote, customNamesMap = null) => {
@@ -559,428 +1538,15 @@ const LaboratorioMapas = () => {
         }
 
         const dataHoraImpressao = `${formatDate(todayDate)} ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
-        
-        const cssStyles = `
-            @page { size: A4 portrait; margin: 10mm 12mm 12mm 12mm; }
-            html, body { width: 100%; margin: 0; padding: 0; }
-            * { box-sizing: border-box; }
-            .mapa-print-document {
-                width: 100%;
-                max-width: none;
-                margin: 0;
-                padding: 0;
-                box-sizing: border-box;
-                font-family: Arial, Helvetica, sans-serif;
-                color: #333;
-                -webkit-print-color-adjust: exact;
-                print-color-adjust: exact;
-            }
-
-            .mapa-print-header-top {
-                display: grid;
-                grid-template-columns: minmax(0, 1fr) auto;
-                align-items: center;
-                gap: 16px;
-            }
-            .mapa-print-laboratorio-container {
-                display: flex;
-                flex-direction: column;
-                justify-content: center;
-                gap: 2px;
-            }
-            .mapa-print-laboratorio-l1 {
-                font-size: 15px;
-                line-height: 1.1;
-                font-weight: 700;
-                color: #0f172a;
-                margin: 0;
-                text-transform: uppercase;
-            }
-            .mapa-print-laboratorio-l2 {
-                font-size: 12px;
-                line-height: 1.2;
-                font-weight: 500;
-                color: #475569;
-                margin: 0;
-            }
-            .mapa-print-logos {
-                display: flex;
-                align-items: center;
-                justify-content: flex-end;
-                gap: 10px;
-                flex-shrink: 0;
-            }
-            .mapa-print-logo-prefeitura {
-                width: auto;
-                max-width: 105px;
-                max-height: 40px;
-                object-fit: contain;
-            }
-            .mapa-print-logo-laboratorio {
-                width: auto;
-                max-width: 36px;
-                max-height: 36px;
-                object-fit: contain;
-            }
-            .mapa-print-title-area {
-                text-align: center;
-                margin-top: 10px;
-                padding-bottom: 8px;
-                margin-bottom: 12px;
-                border-bottom: 1px solid #e2e8f0;
-            }
-            .mapa-print-title-area h1 {
-                margin: 0;
-                font-size: 18px;
-                line-height: 1.15;
-                font-weight: 700;
-                letter-spacing: 0.01em;
-                color: #0f172a;
-            }
-            .mapa-print-reference {
-                display: inline-block;
-                margin-top: 6px;
-                padding: 4px 12px;
-                font-size: 10px;
-                line-height: 1.2;
-                font-weight: 600;
-                color: #1e293b;
-                background-color: #f8fafc;
-                border: 1px solid #e2e8f0;
-                border-radius: 6px;
-            }
-
-            .patient-block {
-                margin-top: 14px;
-                break-inside: avoid;
-                page-break-inside: avoid;
-            }
-            .patient-header {
-                padding: 7px 9px;
-                font-size: 11px;
-                line-height: 1.3;
-                border: 1px solid #cbd5e1;
-                border-left: 3px solid #64748b;
-                font-weight: bold;
-                display: flex;
-                flex-direction: column;
-                align-items: flex-start;
-                gap: 4px;
-                background: #f8fafc;
-            }
-            .patient-obs {
-                font-size: 10.5px;
-                line-height: 1.3;
-                color: #334155;
-                font-weight: 400;
-                width: 100%;
-                word-break: break-word;
-                overflow-wrap: anywhere;
-                white-space: normal;
-            }
-            .patient-obs strong {
-                font-weight: 700;
-                color: #1e293b;
-            }
-            
-            .lab-patient-exams { width: 100%; border-collapse: collapse; font-size: 11px; table-layout: fixed; }
-            .lab-patient-exams th { text-align: left; padding: 6px 9px; border-bottom: 1px solid #e2e8f0; font-size: 10px; }
-            .lab-patient-exams td { padding: 0 4px; border-bottom: 1px dotted #e2e8f0; vertical-align: top; }
-            
-            .col-ex-main { vertical-align: top; }
-            .col-ex-hist1 { width: 35mm; color: #64748b; font-size: 9px; padding-left: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-top: 8px; }
-            .col-ex-hist2 { width: 35mm; color: #64748b; font-size: 9px; padding-left: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-top: 8px; }
-            
-            .exam-row {
-                display: grid;
-                grid-template-columns: 62px minmax(0, 1fr);
-                column-gap: 12px;
-                padding: 8px 4px;
-                break-inside: avoid;
-                page-break-inside: avoid;
-            }
-            .exam-code {
-                font-size: 10px;
-                font-weight: 800;
-                white-space: nowrap;
-            }
-            .exam-name {
-                font-size: 11px;
-                line-height: 1.25;
-                font-weight: 600;
-                margin-bottom: 4px;
-            }
-            .parameter-row {
-                display: grid;
-                grid-template-columns: minmax(140px, auto) minmax(100px, 1fr);
-                align-items: end;
-                column-gap: 8px;
-                min-height: 17px;
-                font-size: 10px;
-            }
-            .parameter-line {
-                width: 100%;
-                min-width: 100px;
-                border-bottom: 1px solid #b8c5d3;
-            }
-            
-            .hist-row-container { display: flex; justify-content: flex-start; align-items: baseline; gap: 12px; margin-bottom: 4px; min-height: 14px; }
-            .hist-item { display: inline-block; white-space: nowrap; }
-            
-            .lab-paper-footer { margin-top: 30px; border-top: 1px solid #e2e8f0; padding-top: 5px; font-size: 9px; color: #94a3b8; display: flex; justify-content: space-between; }
-            
-            .lab-urinalise-compact { margin-bottom: 8px; padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; break-inside: avoid; page-break-inside: avoid; background: transparent; }
-            .lab-urinalise-header { display: flex; flex-direction: column; gap: 4px; background-color: #f8fafc; border-bottom: 1px solid #e2e8f0; padding: 6px 8px; margin: -6px -8px 6px -8px; border-radius: 5px 5px 0 0; box-sizing: border-box; }
-            .u-header-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 16px; align-items: baseline; }
-            .u-patient-identification { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-            .u-patient-demographics { display: flex; align-items: center; justify-content: flex-end; gap: 14px; flex-shrink: 0; white-space: nowrap; }
-            .u-code { font-weight: 600; font-size: 8.5px; color: #475569; white-space: nowrap; }
-            .u-name { font-weight: 700; font-size: 9.5px; color: #111827; white-space: normal; overflow-wrap: anywhere; }
-            .u-age, .u-sex { font-weight: 600; font-size: 9.5px; color: #111827; }
-            .u-header-sub { font-size: 8.5px; line-height: 1.25; color: #475569; display: flex; flex-wrap: wrap; gap: 8px; font-weight: 400; }
-            .u-header-obs { font-size: 8.5px; line-height: 1.25; color: #334155; font-weight: 400; width: 100%; word-break: break-word; overflow-wrap: anywhere; white-space: normal; }
-            .u-header-obs strong { font-weight: 700; color: #111827; }
-            .u-sep { color: #cbd5e1; }
-            .u-exam-title { font-weight: 700; font-size: 10.5px; text-align: center; margin-bottom: 6px; color: #111827; }
-            .u-exam-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 12px; row-gap: 4px; }
-            .u-param-item { display: flex; align-items: flex-end; font-size: 9px; color: #000; line-height: 1.1; }
-            .u-param-obs { grid-column: 1 / -1; margin-top: 2px; }
-            .u-param-label { margin-right: 4px; white-space: nowrap; }
-            .u-param-line { flex: 1; border-bottom: 1px solid #94a3b8; min-width: 20px; position: relative; top: -3px; }
-        `;
-
-        const renderHistItemHTML = (histArray, index) => {
-            if (!histArray || histArray.length <= index) return '';
-            const h = histArray[index];
-            if (!h) return '';
-            const val = String(h.value_numeric || h.value_text || h.observation || '').trim();
-            let displayVal = val;
-            const numericMatch = displayVal.match(/^([<>]?\s*[\d.,]+)\s+[a-zA-Z/%µ].*$/);
-            if (numericMatch && numericMatch[1]) {
-                displayVal = numericMatch[1];
-            }
-            return `<span class="hist-item">${formatDate(h.date)} &rarr; ${escapeHtml(displayVal)}</span>`;
-        };
-
-        const sectorName = snapshot.metadata?.sector?.name || 'SETOR DESCONHECIDO';
-        const isHematologia = sectorName.trim().toUpperCase() === 'HEMATOLOGIA';
-
-        let bodyHtml = '';
-        const isUrinalise = sectorName.trim().toUpperCase() === 'URINÁLISE' || sectorName.trim().toUpperCase() === 'URINALISE';
-
-        snapshot.patients.forEach(pat => {
-            const examesVisiveis = isHematologia
-                ? (pat.exams || []).filter(exam => String(exam.code || '').trim().toUpperCase() !== 'HEMO')
-                : (pat.exams || []);
-
-            if (examesVisiveis.length === 0) return;
-
-            const deduplicatedExams = deduplicateExamsForPrint(examesVisiveis);
-            
-            const resolvedObs = getPatientObservation(pat);
-            const resolvedName = getPatientName(pat, customNamesMap);
-
-            if (isUrinalise) {
-                const obsText = resolvedObs;
-                let examsHtml = '';
-                deduplicatedExams.forEach(ex => {
-                    let gridHtml = '';
-                    if (ex.parameters && ex.parameters.length > 0) {
-                        const col1Keys = ['VOLUME', 'DENSIDADE', 'CORPO', 'CETONICO', 'CETÔNICO', 'BILIRRUBINA', 'EPITELIAIS', 'HEMÁCIAS', 'HEMACIAS', 'CRISTAIS'];
-                        const col2Keys = ['COR', 'PH', 'GLICOSE', 'SANGUE', 'HEMOGLOBINA', 'FILAMENTO', 'BACTÉRIA', 'BACTERIA', 'LEVEDUR'];
-                        const getCol = (name) => {
-                            const n = String(name || '').toUpperCase();
-                            if (n.includes('OBSERVA')) return 4;
-                            if (col1Keys.some(k => n.includes(k))) return 1;
-                            if (col2Keys.some(k => n.includes(k))) return 2;
-                            return 3;
-                        };
-                        const col1 = [], col2 = [], col3 = [], obs = [];
-                        ex.parameters.forEach(p => {
-                            const c = getCol(p.name);
-                            if (c === 1) col1.push(p);
-                            else if (c === 2) col2.push(p);
-                            else if (c === 4) obs.push(p);
-                            else col3.push(p);
-                        });
-                        const maxRows = Math.max(col1.length, col2.length, col3.length);
-                        const sortedParams = [];
-                        for (let i = 0; i < maxRows; i++) {
-                            if (col1[i]) sortedParams.push({ ...col1[i] }); else sortedParams.push({ name: '', _empty: true });
-                            if (col2[i]) sortedParams.push({ ...col2[i] }); else sortedParams.push({ name: '', _empty: true });
-                            if (col3[i]) sortedParams.push({ ...col3[i] }); else sortedParams.push({ name: '', _empty: true });
-                        }
-                        sortedParams.push(...obs);
-
-                        sortedParams.forEach((p, pIdx) => {
-                            if (p._empty) {
-                                gridHtml += `<div style="visibility: hidden"></div>`;
-                                return;
-                            }
-                            const isObs = String(p.name || '').toUpperCase().includes('OBSERVA');
-                            gridHtml += `
-                                <div class="u-param-item ${isObs ? 'u-param-obs' : ''}">
-                                    <span class="u-param-label">${escapeHtml(p.name)}:</span>
-                                    <div class="u-param-line"></div>
-                                </div>
-                            `;
-                        });
-                    } else {
-                        gridHtml += `
-                            <div class="u-param-item u-param-obs">
-                                <span class="u-param-label">Resultado:</span>
-                                <div class="u-param-line"></div>
-                            </div>
-                        `;
-                    }
-
-                    examsHtml += `
-                        <div class="lab-urinalise-exam">
-                            <div class="u-exam-title">${escapeHtml(ex.name).toUpperCase()}</div>
-                            <div class="u-exam-grid">
-                                ${gridHtml}
-                            </div>
-                        </div>
-                    `;
-                });
-
-                bodyHtml += `
-                    <div class="lab-urinalise-compact">
-                        <div class="lab-urinalise-header">
-                            <div class="u-header-main">
-                                <div class="u-patient-identification">
-                                    <span class="u-code">CÓD. ${escapeHtml(pat.code)}</span>
-                                    <span class="u-name">${escapeHtml(resolvedName)}</span>
-                                </div>
-                                <div class="u-patient-demographics">
-                                    <span class="u-age">${escapeHtml(pat.age_at_generation)}</span>
-                                    <span class="u-sex">${escapeHtml(pat.sex)}</span>
-                                </div>
-                            </div>
-                            <div class="u-header-sub">
-                                <span>Origem: ${escapeHtml(pat.origin)}</span>
-                                <span class="u-sep">|</span>
-                                <span>Médico: ${escapeHtml(pat.doctor || 'NÃO INFORMADO')}</span>
-                            </div>
-                            ${obsText ? `
-                            <div class="u-header-obs">
-                                <strong>Observação:</strong> ${escapeHtml(obsText)}
-                            </div>
-                            ` : ''}
-                        </div>
-                        ${examsHtml}
-                    </div>
-                `;
-            } else {
-                let examsRows = '';
-                deduplicatedExams.forEach(ex => {
-                    let paramsHtml = '';
-                    let hist1Html = '';
-                    let hist2Html = '';
-
-                    if (ex.parameters && ex.parameters.length > 0) {
-                        ex.parameters.forEach(p => {
-                            paramsHtml += `
-                                <div class="parameter-row">
-                                    <span>${escapeHtml(p.name || ':')}</span>
-                                    <div class="parameter-line"></div>
-                                </div>
-                            `;
-                            hist1Html += `<div class="hist-row-container">${renderHistItemHTML(p.history, 0)}</div>`;
-                            hist2Html += `<div class="hist-row-container">${renderHistItemHTML(p.history, 1)}</div>`;
-                        });
-                    } else {
-                        paramsHtml = `
-                            <div class="parameter-row">
-                                <span>:</span>
-                                <div class="parameter-line"></div>
-                            </div>
-                        `;
-                        hist1Html = `<div class="hist-row-container">${renderHistItemHTML(ex.history, 0)}</div>`;
-                        hist2Html = `<div class="hist-row-container">${renderHistItemHTML(ex.history, 1)}</div>`;
-                    }
-
-                    examsRows += `
-                        <tr>
-                            <td class="col-ex-main">
-                                <div class="exam-row">
-                                    <div class="exam-code">${escapeHtml(ex.code)}</div>
-                                    <div>
-                                        <div class="exam-name">${escapeHtml(ex.name)}</div>
-                                        <div>${paramsHtml}</div>
-                                    </div>
-                                </div>
-                            </td>
-                            <td class="col-ex-hist1">${hist1Html}</td>
-                            <td class="col-ex-hist2">${hist2Html}</td>
-                        </tr>
-                    `;
-                });
-
-                bodyHtml += `
-                    <div class="patient-block">
-                        <div class="patient-header">
-                            <div style="word-break: break-word; color: #1e293b; width: 100%;">
-                                <span style="font-weight: 800;">CÓD. ${escapeHtml(pat.code)}</span> — <span>${escapeHtml(resolvedName)}</span>
-                            </div>
-                            <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center; color: #475569; width: 100%;">
-                                <span>${escapeHtml(pat.age_at_generation)}</span>
-                                <span style="color: #94a3b8;">|</span>
-                                <span>${escapeHtml(pat.sex)}</span>
-                                <span style="color: #94a3b8;">|</span>
-                                <span>Origem: ${escapeHtml(pat.origin)}</span>
-                                <span style="color: #94a3b8;">|</span>
-                                <span>Médico: ${escapeHtml(pat.doctor || 'NÃO INFORMADO')}</span>
-                            </div>
-                            ${resolvedObs ? `
-                            <div class="patient-obs">
-                                <strong>Observação:</strong> ${escapeHtml(resolvedObs)}
-                            </div>
-                            ` : ''}
-                        </div>
-                        <table class="lab-patient-exams">
-                            ${examsRows}
-                        </table>
-                    </div>
-                `;
-            }
+        const htmlContent = buildMapaPrintHtml({
+            lote,
+            snapshot,
+            displayName,
+            dataHoraImpressao,
+            originUrl: window.location.origin,
+            customNamesMap: customNamesMap || patientNamesById,
+            notesByAttendanceId: attendanceNotesById
         });
-
-        const htmlContent = `
-            <!DOCTYPE html>
-            <html lang="pt-BR">
-            <head>
-                <meta charset="UTF-8">
-                <title>Mapa Coletivo - ${escapeHtml(sectorName)}</title>
-                <style>${cssStyles}</style>
-            </head>
-            <body>
-              <div class="mapa-print-document">
-                <header class="mapa-print-header">
-                    <div class="mapa-print-header-top">
-                        <div class="mapa-print-laboratorio-container">
-                            <div class="mapa-print-laboratorio-l1">LABORATÓRIO MUNICIPAL</div>
-                            <div class="mapa-print-laboratorio-l2">Lindoberg Cândido de Souza</div>
-                        </div>
-                        <div class="mapa-print-logos">
-                            <img src="${new URL('/logo-prefeitura-pb.jpg', window.location.origin).href}" alt="Prefeitura" class="mapa-print-logo-prefeitura">
-                            <img src="${new URL('/logo-laboratorio-pb.jpg', window.location.origin).href}" alt="Laboratório" class="mapa-print-logo-laboratorio">
-                        </div>
-                    </div>
-                    <div class="mapa-print-title-area">
-                        <h1>MAPA DE TRABALHO COLETIVO</h1>
-                        <div class="mapa-print-reference">SETOR: ${escapeHtml(sectorName).toUpperCase()} | DATA REF: ${formatDate(snapshot.metadata?.reference_date)}</div>
-                    </div>
-                </header>
-                ${bodyHtml}
-                <div class="lab-paper-footer">
-                    <p>Impresso por: ${escapeHtml(displayName)} em ${escapeHtml(dataHoraImpressao)}</p>
-                    <p>Gestão 360 - Lote: ${escapeHtml(snapshot.metadata?.batch_id)}</p>
-                </div>
-              </div>
-            </body>
-            </html>
-        `;
 
         printWindow.document.write(htmlContent);
         printWindow.document.close();
@@ -1020,7 +1586,7 @@ const LaboratorioMapas = () => {
     };
 
     useEffect(() => {
-        if (pendingAutoPrintBatchId && selectedLoteId === pendingAutoPrintBatchId) {
+        if (pendingAutoPrintBatchId && selectedLoteId === pendingAutoPrintBatchId && !loadingPreview) {
             const batchToPrint = lotes.find(l => l.id === pendingAutoPrintBatchId);
             if (batchToPrint && batchToPrint.document_snapshot && previewRef.current) {
                 setPendingAutoPrintBatchId(null);
@@ -1036,7 +1602,7 @@ const LaboratorioMapas = () => {
                 });
             }
         }
-    }, [pendingAutoPrintBatchId, selectedLoteId, lotes]);
+    }, [pendingAutoPrintBatchId, selectedLoteId, lotes, loadingPreview]);
 
     const handleConfirmarImpressao = async () => {
         if (!confirmModal.loteId && (!confirmModal.batchIds || confirmModal.batchIds.length === 0)) return;
@@ -1055,6 +1621,7 @@ const LaboratorioMapas = () => {
                 showToast('Lote marcado como impresso.', 'success');
             }
             await carregarLotes();
+            laboratorioMapasService.carregarEstatisticas(currentTenantId).then(setEstatisticas);
             setConfirmModal({ visible: false, type: '', loteId: null, message: '', batchIds: [] });
         } catch (error) {
             showToast(error?.message || 'Erro ao marcar lote.', 'error');
@@ -1082,30 +1649,13 @@ const LaboratorioMapas = () => {
             });
             showToast('Lote cancelado e exames liberados.', 'success');
             await carregarLotes();
-            setConfirmModal({ visible: false, type: '', loteId: null, message: '' });
+            laboratorioMapasService.carregarEstatisticas(currentTenantId).then(setEstatisticas);
+            setConfirmModal({ visible: false, type: '', loteId: null, message: '', batchIds: [] });
         } catch (error) {
             showToast(error?.message || 'Erro ao cancelar lote.', 'error');
         } finally {
             setLoadingAction(false);
         }
-    };
-
-    const escapeHtml = (unsafe) => {
-        if (!unsafe) return '';
-        return String(unsafe)
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;")
-            .replace(/"/g, "&quot;")
-            .replace(/'/g, "&#039;");
-    };
-
-    const formatDate = (dateStr) => {
-        if (!dateStr) return '';
-        if (dateStr.includes('T')) dateStr = dateStr.split('T')[0];
-        const [y, m, d] = dateStr.split('-');
-        if (!y || !m || !d) return dateStr;
-        return `${d}/${m}/${y}`;
     };
 
     const formatDateTime = (dtStr) => {
@@ -1131,6 +1681,8 @@ const LaboratorioMapas = () => {
         previewSnap = typeof selectedLote.document_snapshot === 'string' ? JSON.parse(selectedLote.document_snapshot) : selectedLote.document_snapshot;
     }
 
+    const previewUsesProtocolLayout = selectedLote && previewSnap ? isProtocolBatch(selectedLote, previewSnap) : false;
+
     // Calcula resumo dinâmico
     let totalPacientes = 0;
     let totalExames = 0;
@@ -1148,6 +1700,8 @@ const LaboratorioMapas = () => {
         pendentes = estatisticas.pendentes;
         impressos = estatisticas.impressos;
     }
+
+    const isConfirmPrintType = confirmModal.type === 'PRINT' || confirmModal.type === 'PRINT_VIRTUAL';
 
     return (
         <div className="laboratorio-mapas lab-mapas-container">
@@ -1181,15 +1735,16 @@ const LaboratorioMapas = () => {
                                     const secName = snapInfo?.metadata?.sector?.name || bData.sector_name || 'Setor';
                                     const patCount = snapInfo?.patients?.length || bData.patient_count || 0;
                                     const exCount = snapInfo?.patients?.reduce((acc, p) => acc + (p.exams?.length || 0), 0) || bData.exam_count || 0;
-                                    const codeStart = snapInfo?.metadata?.code_range?.start || bData.start_patient_code;
-                                    const codeEnd = snapInfo?.metadata?.code_range?.end || bData.end_patient_code;
+                                    const rangeLabel = formatBatchRangeLabel(bData, snapInfo);
+                                    const isV2Item = isProtocolBatch(bData, snapInfo);
+                                    const countUnitLabel = isV2Item ? (patCount === 1 ? 'atendimento' : 'atendimentos') : 'pacientes';
                                     const statusObj = getStatusInfo(bData.status);
 
                                     return (
                                         <div key={bId} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px', border: '1px solid #e2e8f0', borderRadius: '6px', background: '#f8fafc' }}>
                                             <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.85rem' }}>
                                                 <div style={{ fontWeight: 600, color: '#1e293b' }}>{secName} <span style={{color: '#94a3b8', margin: '0 4px', fontWeight: 'normal'}}>•</span> {formatDate(bData.reference_date)}</div>
-                                                <div style={{ color: '#475569' }}>Cód.: {codeStart} a {codeEnd} <span style={{color: '#94a3b8', margin: '0 4px'}}>•</span> {patCount} pacientes <span style={{color: '#94a3b8', margin: '0 4px'}}>•</span> {exCount} exames</div>
+                                                <div style={{ color: '#475569' }}>{rangeLabel} <span style={{color: '#94a3b8', margin: '0 4px'}}>•</span> {patCount} {countUnitLabel} <span style={{color: '#94a3b8', margin: '0 4px'}}>•</span> {exCount} exames</div>
                                                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                                     <span className={`lab-status-tag ${statusObj.cls}`} style={{ padding: '2px 6px', fontSize: '0.7rem' }}>{statusObj.text}</span>
                                                     <span style={{ color: '#94a3b8', fontSize: '0.75rem' }}>Gerado em: {formatDateTime(bData.generated_at)}</span>
@@ -1215,11 +1770,11 @@ const LaboratorioMapas = () => {
 
                         <div className="lab-modal-actions" style={confirmModal.type === 'CHOICE' ? { marginTop: '20px' } : {}}>
                             <button className="lab-btn lab-btn-outline" onClick={() => setConfirmModal({ visible: false, type: '', loteId: null, message: '', batchIds: [] })} disabled={loadingAction}>
-                                {confirmModal.type === 'CHOICE' ? 'Cancelar' : confirmModal.type === 'PRINT' ? 'Manter como pendente' : 'Manter lote'}
+                                {confirmModal.type === 'CHOICE' ? 'Cancelar' : isConfirmPrintType ? 'Manter como pendente' : 'Manter lote'}
                             </button>
-                            {confirmModal.type === 'PRINT' && (
+                            {isConfirmPrintType && (
                                 <button className="lab-btn lab-btn-success" onClick={handleConfirmarImpressao} disabled={loadingAction}>
-                                    {loadingAction ? <Loader2 size={16} className="animate-spin" /> : 'Marcar como impresso'}
+                                    {loadingAction ? <Loader2 size={16} className="animate-spin" /> : (confirmModal.type === 'PRINT_VIRTUAL' ? 'Marcar lotes como impressos' : 'Marcar como impresso')}
                                 </button>
                             )}
                             {confirmModal.type === 'CANCEL' && (
@@ -1235,10 +1790,9 @@ const LaboratorioMapas = () => {
             <header className="lab-mapas-header">
                 <div>
                     <h1 className="lab-title">Mapas</h1>
-                    <p className="lab-subtitle">Geração coletiva de mapas de trabalho por setor e faixa de códigos</p>
+                    <p className="lab-subtitle">Geração coletiva de mapas de trabalho por setor e faixa de protocolos</p>
                 </div>
                 <div className="lab-header-actions">
-                    {/* Botão Nova Consulta removido conforme solicitação */}
                 </div>
             </header>
 
@@ -1246,7 +1800,18 @@ const LaboratorioMapas = () => {
                 <div className="lab-filters-grid">
                     <div className="lab-filter-item">
                         <label>Data</label>
-                        <input type="date" value={filters.data} onChange={(e) => setFilters({...filters, data: e.target.value})} ref={dataRef} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); if (setorInputRef.current) setorInputRef.current.focus(); } }} />
+                        <input
+                            type="date"
+                            value={filters.data}
+                            onChange={(e) => setFilters({ ...filters, data: e.target.value })}
+                            ref={dataRef}
+                            onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    if (setorInputRef.current) setorInputRef.current.focus();
+                                }
+                            }}
+                        />
                     </div>
                     <div className="lab-filter-item">
                         <label>Setor</label>
@@ -1287,9 +1852,7 @@ const LaboratorioMapas = () => {
                                         const sec = filteredSectors[idx];
                                         if (sec) handleSelectSector(sec);
                                     } else if (!showSectorOptions && filters.setor) {
-                                        if (codigoInicialRef.current) codigoInicialRef.current.focus();
-                                    } else if (showSectorOptions && filteredSectors.length === 0) {
-                                        // do nothing
+                                        if (protocoloInicialRef.current) protocoloInicialRef.current.focus();
                                     }
                                 }
                             }}
@@ -1330,12 +1893,37 @@ const LaboratorioMapas = () => {
                         )}
                     </div>
                     <div className="lab-filter-item">
-                        <label>Código Inicial</label>
-                        <input type="number" placeholder="Opcional" value={filters.codigoInicial} onChange={(e) => setFilters({...filters, codigoInicial: e.target.value})} ref={codigoInicialRef} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); if (codigoFinalRef.current) codigoFinalRef.current.focus(); } }} />
+                        <label>Protocolo Inicial</label>
+                        <input
+                            type="text"
+                            placeholder="Opcional (ex: 2026-5643)"
+                            value={filters.protocoloInicial}
+                            onChange={(e) => setFilters({ ...filters, protocoloInicial: e.target.value })}
+                            ref={protocoloInicialRef}
+                            onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    if (protocoloFinalRef.current) protocoloFinalRef.current.focus();
+                                }
+                            }}
+                        />
                     </div>
                     <div className="lab-filter-item">
-                        <label>Código Final</label>
-                        <input type="number" placeholder="Opcional" value={filters.codigoFinal} onChange={(e) => setFilters({...filters, codigoFinal: e.target.value})} ref={codigoFinalRef} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); if (gerarBtnRef.current) gerarBtnRef.current.focus(); handleGerarLote(); } }} />
+                        <label>Protocolo Final</label>
+                        <input
+                            type="text"
+                            placeholder="Opcional (ex: 2026-5660)"
+                            value={filters.protocoloFinal}
+                            onChange={(e) => setFilters({ ...filters, protocoloFinal: e.target.value })}
+                            ref={protocoloFinalRef}
+                            onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    if (gerarBtnRef.current) gerarBtnRef.current.focus();
+                                    handleGerarLote();
+                                }
+                            }}
+                        />
                     </div>
                     <div className="lab-filters-actions">
                         {canWriteLaboratorio(tenantLink?.role) && (
@@ -1353,7 +1941,7 @@ const LaboratorioMapas = () => {
                     <div className="lab-summary-mini-icon" style={{ backgroundColor: '#8b5cf615', color: '#8b5cf6' }}><User size={20} /></div>
                     <div className="lab-summary-mini-info">
                         <span className="lab-summary-mini-value">{totalPacientes}</span>
-                        <span className="lab-summary-mini-label">Pacientes</span>
+                        <span className="lab-summary-mini-label">{selectedLote && previewUsesProtocolLayout ? 'Atendimentos' : 'Pacientes'}</span>
                     </div>
                 </div>
                 <div className="lab-summary-mini-card">
@@ -1404,8 +1992,9 @@ const LaboratorioMapas = () => {
                                 const secName = snapInfo?.metadata?.sector?.name || lote.sector_name || 'Setor';
                                 const patCount = snapInfo?.patients?.length || lote.patient_count || 0;
                                 const exCount = snapInfo?.patients?.reduce((acc, p) => acc + (p.exams?.length || 0), 0) || lote.exam_count || 0;
-                                const codeStart = snapInfo?.metadata?.code_range?.start || lote.start_patient_code;
-                                const codeEnd = snapInfo?.metadata?.code_range?.end || lote.end_patient_code;
+                                const rangeLabel = formatBatchRangeLabel(lote, snapInfo);
+                                const isV2Item = isProtocolBatch(lote, snapInfo);
+                                const countUnitLabel = isV2Item ? (patCount === 1 ? 'atendimento' : 'atendimentos') : 'pacientes';
                                 const statusObj = getStatusInfo(lote.status);
 
                                 return (
@@ -1415,8 +2004,8 @@ const LaboratorioMapas = () => {
                                             <span className="lab-item-date">{formatDateTime(lote.generated_at)}</span>
                                         </div>
                                         <div className="lab-item-body">
-                                            <div>{formatDate(lote.reference_date)} <span style={{color: '#94a3b8', margin: '0 4px'}}>•</span> Cód.: {codeStart} a {codeEnd}</div>
-                                            <div>{patCount} pacientes <span style={{color: '#94a3b8', margin: '0 4px'}}>•</span> {exCount} exames</div>
+                                            <div>{formatDate(lote.reference_date)} <span style={{color: '#94a3b8', margin: '0 4px'}}>•</span> {rangeLabel}</div>
+                                            <div>{patCount} {countUnitLabel} <span style={{color: '#94a3b8', margin: '0 4px'}}>•</span> {exCount} exames</div>
                                         </div>
                                         <div className="lab-item-footer">
                                             <span className={`lab-status-tag ${statusObj.cls}`}>{statusObj.text}</span>
@@ -1462,6 +2051,8 @@ const LaboratorioMapas = () => {
                                 <span>Selecione um lote para visualizar o mapa coletivo.</span>
                                 <FileText size={32} style={{ color: '#cbd5e1', strokeWidth: 1.5 }} />
                             </div>
+                        ) : loadingPreview ? (
+                            <div className="empty-state"><Loader2 size={24} className="animate-spin" /> Carregando prévia...</div>
                         ) : !previewSnap || !previewSnap.patients ? (
                             <div className="empty-state">Lote sem snapshot válido.</div>
                         ) : (
@@ -1488,7 +2079,11 @@ const LaboratorioMapas = () => {
                                         if (!histArray || histArray.length <= index) return null;
                                         const h = histArray[index];
                                         if (!h) return null;
-                                        const val = String(h.value_numeric || h.value_text || h.observation || '').trim();
+                                        const rawVal = h.value_numeric !== null && h.value_numeric !== undefined && h.value_numeric !== ''
+                                            ? h.value_numeric
+                                            : (h.value_text || h.observation || '');
+                                        const val = String(rawVal).trim();
+                                        if (!val) return null;
                                         let displayVal = val;
                                         const numericMatch = displayVal.match(/^([<>]?\s*[\d.,]+)\s+[a-zA-Z/%µ].*$/);
                                         if (numericMatch && numericMatch[1]) {
@@ -1501,11 +2096,19 @@ const LaboratorioMapas = () => {
                                         );
                                     };
 
-                                    const isHematologia = (previewSnap.metadata?.sector?.name || '').trim().toUpperCase() === 'HEMATOLOGIA';
+                                    const sectorName = (previewSnap.metadata?.sector?.name || '').trim().toUpperCase();
+                                    const isHematologia = sectorName === 'HEMATOLOGIA';
+                                    const isUrinalise = sectorName === 'URINÁLISE' || sectorName === 'URINALISE';
+                                    const blocksToRender = prepareBlocksForRender(previewSnap, previewUsesProtocolLayout);
 
-                                    return previewSnap.patients.map((pat, idx) => {
-                                        const resolvedObs = getPatientObservation(pat);
-                                        const resolvedName = getPatientName(pat);
+                                    return blocksToRender.map((pat, idx) => {
+                                        const resolvedObs = resolveBlockObservation(pat, previewUsesProtocolLayout, attendanceNotesById);
+                                        const resolvedName = resolvePatientDisplayName(pat, patientNamesById);
+                                        const protocolDisplay = formatProtocolDisplay(pat.protocol_number, 'Não informado');
+                                        const secondaryCode = pat?.code !== null && pat?.code !== undefined && String(pat.code).trim() !== ''
+                                            ? String(pat.code).trim()
+                                            : null;
+                                        const blockKey = pat?.attendance_id || `${pat?.patient_id || idx}_${idx}`;
                                         
                                         const examesVisiveis = isHematologia
                                             ? (pat.exams || []).filter(exam => String(exam.code || '').trim().toUpperCase() !== 'HEMO')
@@ -1514,15 +2117,18 @@ const LaboratorioMapas = () => {
                                         if (examesVisiveis.length === 0) return null;
 
                                         const deduplicatedExams = deduplicateExamsForPrint(examesVisiveis);
-                                        const isUrinalise = (previewSnap.metadata?.sector?.name || '').trim().toUpperCase() === 'URINÁLISE' || (previewSnap.metadata?.sector?.name || '').trim().toUpperCase() === 'URINALISE';
 
                                         if (isUrinalise) {
                                             return (
-                                                <div key={idx} className="lab-patient-block lab-urinalise-compact">
+                                                <div key={blockKey} className="lab-patient-block lab-urinalise-compact">
                                                     <div className="lab-urinalise-header">
                                                         <div className="u-header-main">
                                                             <div className="u-patient-identification">
-                                                                <span className="u-code">CÓD. {pat.code}</span>
+                                                                {previewUsesProtocolLayout ? (
+                                                                    <span className="u-protocol">PROT. {protocolDisplay}</span>
+                                                                ) : (
+                                                                    <span className="u-code">CÓD. {pat.code}</span>
+                                                                )}
                                                                 <span className="u-name">{resolvedName}</span>
                                                             </div>
                                                             <div className="u-patient-demographics">
@@ -1531,6 +2137,12 @@ const LaboratorioMapas = () => {
                                                             </div>
                                                         </div>
                                                         <div className="u-header-sub">
+                                                            {previewUsesProtocolLayout && secondaryCode && (
+                                                                <>
+                                                                    <span className="u-patient-code-sec">Cód. Pac.: {secondaryCode}</span>
+                                                                    <span className="u-sep">|</span>
+                                                                </>
+                                                            )}
                                                             <span>Origem: {pat.origin}</span>
                                                             <span className="u-sep">|</span>
                                                             <span>Médico: {pat.doctor || 'NÃO INFORMADO'}</span>
@@ -1542,7 +2154,7 @@ const LaboratorioMapas = () => {
                                                         )}
                                                     </div>
                                                     {deduplicatedExams.map((ex, eIdx) => (
-                                                        <div key={eIdx} className="lab-urinalise-exam">
+                                                        <div key={ex.attendance_exam_id || eIdx} className="lab-urinalise-exam">
                                                             <div className="u-exam-title">{ex.name.toUpperCase()}</div>
                                                             <div className="u-exam-grid">
                                                                 {ex.parameters && ex.parameters.length > 0 ? (
@@ -1611,11 +2223,22 @@ const LaboratorioMapas = () => {
                                         }
 
                                         return (
-                                            <div key={idx} className="lab-patient-block">
+                                            <div key={blockKey} className="lab-patient-block">
                                                 <div className="lab-patient-header" style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
-                                                    <div style={{ wordBreak: 'break-word', color: '#1e293b' }}>
-                                                        <span style={{ fontWeight: 700 }}>CÓD. {pat.code}</span> — <span>{resolvedName}</span>
-                                                    </div>
+                                                    {previewUsesProtocolLayout ? (
+                                                        <div className="lab-patient-id-line">
+                                                            <div className="lab-patient-primary-group">
+                                                                <span className="lab-protocol-highlight">PROT. {protocolDisplay}</span> — <span>{resolvedName}</span>
+                                                            </div>
+                                                            {secondaryCode && (
+                                                                <span className="lab-patient-code-secondary">Cód. Pac.: {secondaryCode}</span>
+                                                            )}
+                                                        </div>
+                                                    ) : (
+                                                        <div style={{ wordBreak: 'break-word', color: '#1e293b' }}>
+                                                            <span style={{ fontWeight: 700 }}>CÓD. {pat.code}</span> — <span>{resolvedName}</span>
+                                                        </div>
+                                                    )}
                                                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', fontSize: '0.8rem', color: '#475569' }}>
                                                         <span>{pat.age_at_generation}</span>
                                                         <span style={{ color: '#94a3b8' }}>|</span>
@@ -1634,7 +2257,7 @@ const LaboratorioMapas = () => {
                                                 <table className="lab-patient-exams">
                                                     <tbody>
                                                         {deduplicatedExams.map((ex, eIdx) => (
-                                                            <tr key={eIdx}>
+                                                            <tr key={ex.attendance_exam_id || eIdx}>
                                                                 <td className="col-ex-main">
                                                                     <div style={{ display: 'grid', gridTemplateColumns: '72px minmax(0, 1fr)', columnGap: '12px', alignItems: 'start' }}>
                                                                         <div style={{ fontWeight: 'bold', whiteSpace: 'nowrap' }}>{ex.code}</div>
