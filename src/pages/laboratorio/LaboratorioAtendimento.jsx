@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Search, UserPlus, Activity, Loader2, AlertCircle, CheckCircle2, Edit2, Printer } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
-import { gerarEImprimirProtocolo } from '../../utils/laboratorioHelpers';
+import { gerarEImprimirProtocolo, formatProtocolDisplay } from '../../utils/laboratorioHelpers';
 import { laboratorioAtendimentoService } from '../../services/api/laboratorioAtendimento.service';
 import { laboratorioPacientesService } from '../../services/api/laboratorioPacientes.service';
 import { useAuth } from '../../context/AuthContext';
@@ -175,6 +175,7 @@ const LaboratorioAtendimento = () => {
     const [selectedPatientForModal, setSelectedPatientForModal] = useState(null);
 
     const [successMessage, setSuccessMessage] = useState(null);
+    const [successProtocol, setSuccessProtocol] = useState(null);
 
     // --- ESTADOS DO MODAL DE EDIÇÃO DE PACIENTE (LISTA) ---
     const [isPacienteEditModalOpen, setIsPacienteEditModalOpen] = useState(false);
@@ -182,6 +183,7 @@ const LaboratorioAtendimento = () => {
 
     const searchRef = useRef(null);
     const typingTimeoutRef = useRef(null);
+    const successTimeoutRef = useRef(null);
     const latestSearchTermRef = useRef('');
 
     useEffect(() => {
@@ -191,6 +193,7 @@ const LaboratorioAtendimento = () => {
         }
         return () => {
             if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+            if (successTimeoutRef.current) clearTimeout(successTimeoutRef.current);
         };
     }, []);
 
@@ -213,6 +216,7 @@ const LaboratorioAtendimento = () => {
         setIsSearchingPatient(true);
         setSearchError(null);
         setSuccessMessage(null);
+        setSuccessProtocol(null);
         setHasSearchedPatient(false);
         try {
             const resultado = await laboratorioPacientesService.buscarPacientes({
@@ -243,6 +247,7 @@ const LaboratorioAtendimento = () => {
         const newValue = e.target.value;
         setSearchTerm(newValue);
         setSuccessMessage(null);
+        setSuccessProtocol(null);
         
         if (typingTimeoutRef.current) {
             clearTimeout(typingTimeoutRef.current);
@@ -275,6 +280,7 @@ const LaboratorioAtendimento = () => {
     const handleOpenModalForNewPatient = () => {
         setSelectedPatientForModal(null);
         setSuccessMessage(null);
+        setSuccessProtocol(null);
         setIsOperacionalModalOpen(true);
     };
 
@@ -285,6 +291,7 @@ const LaboratorioAtendimento = () => {
         }
         setSelectedPatientForModal(paciente);
         setSuccessMessage(null);
+        setSuccessProtocol(null);
         setIsOperacionalModalOpen(true);
     };
 
@@ -293,18 +300,23 @@ const LaboratorioAtendimento = () => {
         setSelectedPatientForModal(null);
     };
 
-    const handleModalSuccess = (msg) => {
+    const handleModalSuccess = (msg, meta = null) => {
         setIsOperacionalModalOpen(false);
         setSelectedPatientForModal(null);
         setSuccessMessage(msg);
+        const formattedProto = meta?.protocolo ? formatProtocolDisplay(meta.protocolo, '') : '';
+        setSuccessProtocol(formattedProto || null);
         setSearchTerm('');
         setPacientesResult([]);
         setHasSearchedPatient(false);
         carregarPacientesRecentes();
         if (searchRef.current) searchRef.current.focus();
         
-        // Limpar a mensagem de sucesso após 5 segundos
-        setTimeout(() => setSuccessMessage(null), 5000);
+        if (successTimeoutRef.current) clearTimeout(successTimeoutRef.current);
+        successTimeoutRef.current = setTimeout(() => {
+            setSuccessMessage(null);
+            setSuccessProtocol(null);
+        }, 7000);
     };
 
     const handleOpenEditModal = (e, patientId) => {
@@ -317,6 +329,7 @@ const LaboratorioAtendimento = () => {
         setIsPacienteEditModalOpen(false);
         setEditingPatientId(null);
         setSuccessMessage(msg);
+        setSuccessProtocol(null);
         
         // Atualizar lista sem recarregar ou perder busca
         if (updatedPatient) {
@@ -324,7 +337,11 @@ const LaboratorioAtendimento = () => {
             setPacientesResult(prev => prev.map(p => p.id === updatedPatient.id ? updatedPatient : p));
         }
         
-        setTimeout(() => setSuccessMessage(null), 5000);
+        if (successTimeoutRef.current) clearTimeout(successTimeoutRef.current);
+        successTimeoutRef.current = setTimeout(() => {
+            setSuccessMessage(null);
+            setSuccessProtocol(null);
+        }, 5000);
     };
 
     const renderPatientList = (patients, title, subTitle, emptyDescription, isSearch) => (
@@ -481,8 +498,26 @@ const LaboratorioAtendimento = () => {
                 )}
                 
                 {successMessage && (
-                    <div style={{ marginTop: '1rem', padding: '1rem', background: '#ecfdf5', border: '1px dashed #10b981', borderRadius: '8px', textAlign: 'center', color: '#047857', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem' }}>
-                        <CheckCircle2 size={18} /> {successMessage}
+                    <div style={{ marginTop: '1rem', padding: '1rem', background: '#ecfdf5', border: '1px dashed #10b981', borderRadius: '8px', textAlign: 'center', color: '#047857', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                        <CheckCircle2 size={18} />
+                        {successProtocol ? (
+                            <>
+                                <span style={{ fontWeight: 500 }}>Atendimento salvo com sucesso.</span>
+                                <span style={{
+                                    backgroundColor: '#047857',
+                                    color: '#ffffff',
+                                    padding: '0.2rem 0.65rem',
+                                    borderRadius: '6px',
+                                    fontWeight: 700,
+                                    fontSize: '0.95rem',
+                                    letterSpacing: '0.02em'
+                                }}>
+                                    PROTOCOLO: {successProtocol}
+                                </span>
+                            </>
+                        ) : (
+                            <span>{successMessage}</span>
+                        )}
                     </div>
                 )}
             </div>

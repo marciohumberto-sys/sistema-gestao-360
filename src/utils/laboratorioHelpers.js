@@ -804,48 +804,307 @@ export function applyExamCalculations(examCode, formState) {
     return formState;
 }
 
-export const gerarEImprimirProtocolo = (currentPatientData, attendanceData, examesSolicitados) => {
-    return new Promise((resolve) => {
-        const iframe = document.createElement('iframe');
-        iframe.style.display = 'none';
-        document.body.appendChild(iframe);
-        
-        const formatDataBR = (dataString) => {
-            if (!dataString) return '';
-            const partes = dataString.split('-');
-            if (partes.length !== 3) return dataString;
-            return `${partes[2]}/${partes[1]}/${partes[0]}`;
-        };
+/**
+ * Extrai ano e sequência numérica de um protocolo (completo LAB-YYYY-NNNN ou abreviado YYYY-NNNN).
+ * Retorna null caso o valor não siga o padrão de protocolo anual.
+ */
+function parseStructuredProtocolParts(protocolValue) {
+    if (protocolValue === null || protocolValue === undefined) return null;
+    const trimmed = String(protocolValue).trim();
+    if (!trimmed) return null;
 
-        const patientAge = calculateAge(currentPatientData.birth_date);
-        
-        let docName = attendanceData.requesting_doctor ? attendanceData.requesting_doctor.toUpperCase() : '0000 - NÃO INFORMADO';
-        if (attendanceData.requesting_doctor && attendanceData.requesting_doctor_crm) {
-            docName += ` | CRM: ${attendanceData.requesting_doctor_crm}`;
+    const match = trimmed.match(/^(?:LAB-)?(\d{4})-(\d+)$/i);
+    if (!match) return null;
+
+    const yearStr = match[1];
+    const seqRaw = match[2];
+    const year = Number(yearStr);
+    const sequence = Number(seqRaw);
+
+    if (!Number.isSafeInteger(year) || !Number.isSafeInteger(sequence)) {
+        return null;
+    }
+
+    const paddedSeq = seqRaw.length < 4 ? seqRaw.padStart(4, '0') : seqRaw;
+
+    return {
+        year,
+        yearStr,
+        sequence,
+        sequenceRaw: seqRaw,
+        paddedSequence: paddedSeq,
+        canonicalProtocol: `LAB-${yearStr}-${paddedSeq}`,
+        displayProtocol: `${yearStr}-${seqRaw}`
+    };
+}
+
+/**
+ * Formata visualmente o protocolo do atendimento no padrão preferencial YYYY-NNNN (ex.: LAB-2026-5513 -> 2026-5513),
+ * preservando zeros à esquerda e sequências acima de 9999. Nunca utiliza código do paciente como fallback.
+ */
+export function formatProtocolDisplay(protocolNumber, fallback = '---') {
+    if (protocolNumber === null || protocolNumber === undefined) return fallback;
+    const trimmed = String(protocolNumber).trim();
+    if (!trimmed) return fallback;
+
+    const parsed = parseStructuredProtocolParts(trimmed);
+    if (parsed) {
+        return `${parsed.yearStr}-${parsed.sequenceRaw}`;
+    }
+
+    return trimmed.replace(/^LAB-/i, '') || fallback;
+}
+
+/**
+ * Interpreta uma referência operacional digitada pelo usuário sem presumir silenciosamente
+ * se uma entrada puramente numérica é protocolo ou código de paciente.
+ */
+export function parseOperationalReference(rawInput) {
+    if (rawInput === null || rawInput === undefined) {
+        return {
+            kind: 'EMPTY',
+            isAmbiguous: false,
+            raw: '',
+            protocolCandidates: [],
+            protocolSuffixes: [],
+            patientCodeCandidate: null
+        };
+    }
+
+    const raw = String(rawInput);
+    const trimmed = raw.trim();
+
+    if (!trimmed) {
+        return {
+            kind: 'EMPTY',
+            isAmbiguous: false,
+            raw,
+            protocolCandidates: [],
+            protocolSuffixes: [],
+            patientCodeCandidate: null
+        };
+    }
+
+    const fullMatch = trimmed.match(/^LAB-(\d{4})-(\d+)$/i);
+    if (fullMatch) {
+        const yearStr = fullMatch[1];
+        const seqRaw = fullMatch[2];
+        const paddedSeq = seqRaw.length < 4 ? seqRaw.padStart(4, '0') : seqRaw;
+        const canonical = `LAB-${yearStr}-${paddedSeq}`;
+        const exactUpper = `LAB-${yearStr}-${seqRaw}`;
+        const candidates = Array.from(new Set([canonical, exactUpper]));
+
+        return {
+            kind: 'FULL_PROTOCOL',
+            isAmbiguous: false,
+            raw,
+            year: Number(yearStr),
+            sequence: Number(seqRaw),
+            sequenceRaw: seqRaw,
+            canonicalProtocol: canonical,
+            displayProtocol: `${yearStr}-${paddedSeq}`,
+            protocolCandidates: candidates,
+            protocolSuffixes: [],
+            patientCodeCandidate: null
+        };
+    }
+
+    const shortMatch = trimmed.match(/^(\d{4})-(\d+)$/);
+    if (shortMatch) {
+        const yearStr = shortMatch[1];
+        const seqRaw = shortMatch[2];
+        const paddedSeq = seqRaw.length < 4 ? seqRaw.padStart(4, '0') : seqRaw;
+        const canonical = `LAB-${yearStr}-${paddedSeq}`;
+        const exactUpper = `LAB-${yearStr}-${seqRaw}`;
+        const candidates = Array.from(new Set([canonical, exactUpper]));
+
+        return {
+            kind: 'SHORT_PROTOCOL',
+            isAmbiguous: false,
+            raw,
+            year: Number(yearStr),
+            sequence: Number(seqRaw),
+            sequenceRaw: seqRaw,
+            canonicalProtocol: canonical,
+            displayProtocol: `${yearStr}-${paddedSeq}`,
+            protocolCandidates: candidates,
+            protocolSuffixes: [],
+            patientCodeCandidate: null
+        };
+    }
+
+    const digitsMatch = trimmed.match(/^(\d+)$/);
+    if (digitsMatch) {
+        const digits = digitsMatch[1];
+        const paddedSuffix = digits.length < 4 ? digits.padStart(4, '0') : digits;
+        const suffixes = Array.from(new Set([paddedSuffix, digits]));
+
+        return {
+            kind: 'NUMERIC_AMBIGUOUS',
+            isAmbiguous: true,
+            raw,
+            digits,
+            sequence: Number(digits),
+            protocolCandidates: [],
+            protocolSuffixes: suffixes,
+            patientCodeCandidate: digits
+        };
+    }
+
+    return {
+        kind: 'OTHER',
+        isAmbiguous: false,
+        raw,
+        normalized: trimmed,
+        protocolCandidates: [],
+        protocolSuffixes: [],
+        patientCodeCandidate: null
+    };
+}
+
+/**
+ * Compara numericamente dois protocolos por (ano ASC, sequência ASC),
+ * suportando formatos completos/abreviados, zeros à esquerda e sequências > 9999.
+ */
+export function compareProtocolNumbers(protocolA, protocolB) {
+    const parsedA = parseStructuredProtocolParts(protocolA);
+    const parsedB = parseStructuredProtocolParts(protocolB);
+
+    if (parsedA && parsedB) {
+        if (parsedA.year !== parsedB.year) {
+            return parsedA.year - parsedB.year;
         }
-        
-        const obs = attendanceData.observations ? attendanceData.observations : '';
-        const dataAtend = formatDataBR(attendanceData.attendance_date);
-        
-        let examesHtml = '';
-        for (let i = 0; i < examesSolicitados.length; i += 2) {
-            const leftIndex = i;
-            const rightIndex = i + 1;
-            
-            const leftExam = examesSolicitados[leftIndex];
-            const rightExam = examesSolicitados[rightIndex];
-            
-            const leftNum = String(leftIndex + 1).padStart(2, '0');
-            const leftName = leftExam ? leftExam.name : '';
-            
-            let rightNum = '';
-            let rightName = '';
-            if (rightExam) {
-                rightNum = String(rightIndex + 1).padStart(2, '0');
-                rightName = rightExam.name;
+        return parsedA.sequence - parsedB.sequence;
+    }
+
+    if (parsedA && !parsedB) return -1;
+    if (!parsedA && parsedB) return 1;
+
+    const strA = protocolA === null || protocolA === undefined ? '' : String(protocolA).trim();
+    const strB = protocolB === null || protocolB === undefined ? '' : String(protocolB).trim();
+    if (!strA && !strB) return 0;
+    if (strA && !strB) return -1;
+    if (!strA && strB) return 1;
+
+    return strA.localeCompare(strB, undefined, { numeric: true, sensitivity: 'base' });
+}
+
+/**
+ * Sanitiza um trecho de identificador para uso seguro em nomes de arquivos,
+ * preservando letras, dígitos (inclusive zeros à esquerda e >9999), hífen e underscore.
+ */
+function sanitizeZipIdentifierPart(value) {
+    if (value === null || value === undefined) return '';
+    return String(value)
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]+/g, '-')
+        .replace(/-{2,}/g, '-')
+        .replace(/^[-_]+|[-_]+$/g, '');
+}
+
+/**
+ * Constrói o nome único e seguro de um PDF a ser incluído em um pacote ZIP de laudos,
+ * utilizando o protocolo do atendimento como referência principal (ex.: laudo_2026-5473.pdf),
+ * tratando protocolos ausentes com identificador único e prevenindo qualquer sobrescrita.
+ */
+export function buildZipPdfFileName({
+    protocolo = null,
+    attendanceId = null,
+    resultId = null,
+    examCode = null,
+    usedFileNames = null,
+    fallbackIndex = 1
+} = {}) {
+    const formattedProto = formatProtocolDisplay(protocolo, '');
+    const safeProto = sanitizeZipIdentifierPart(formattedProto);
+    const safeExamCode = sanitizeZipIdentifierPart(examCode);
+    const safeUniqueId = sanitizeZipIdentifierPart(attendanceId || resultId);
+
+    let baseStem;
+    if (safeProto) {
+        baseStem = safeExamCode ? `laudo_${safeProto}_${safeExamCode}` : `laudo_${safeProto}`;
+    } else {
+        const fallbackToken = safeUniqueId || `item-${fallbackIndex}`;
+        baseStem = safeExamCode
+            ? `laudo_atendimento_${fallbackToken}_${safeExamCode}`
+            : `laudo_atendimento_${fallbackToken}`;
+    }
+
+    let finalName = `${baseStem}.pdf`;
+
+    if (usedFileNames instanceof Set) {
+        if (usedFileNames.has(finalName.toLowerCase())) {
+            if (safeUniqueId && !baseStem.toLowerCase().endsWith(safeUniqueId.toLowerCase())) {
+                const candidateWithId = `${baseStem}_${safeUniqueId}.pdf`;
+                if (!usedFileNames.has(candidateWithId.toLowerCase())) {
+                    finalName = candidateWithId;
+                }
             }
-            
-            examesHtml += `
+
+            let counter = 2;
+            while (usedFileNames.has(finalName.toLowerCase())) {
+                finalName = safeUniqueId && !baseStem.toLowerCase().endsWith(safeUniqueId.toLowerCase())
+                    ? `${baseStem}_${safeUniqueId}_${counter}.pdf`
+                    : `${baseStem}_${counter}.pdf`;
+                counter += 1;
+            }
+        }
+
+        usedFileNames.add(finalName.toLowerCase());
+    }
+
+    return finalName;
+}
+
+export const buildComprovanteAtendimentoHtml = (currentPatientData, attendanceData, examesSolicitados) => {
+    const safePatient = currentPatientData || {};
+    const safeAttendance = attendanceData || {};
+    const safeExams = Array.isArray(examesSolicitados) ? examesSolicitados : [];
+
+    const formatDataBR = (dataString) => {
+        if (!dataString) return '';
+        const cleanDate = String(dataString).slice(0, 10);
+        const partes = cleanDate.split('-');
+        if (partes.length !== 3) return dataString;
+        return `${partes[2]}/${partes[1]}/${partes[0]}`;
+    };
+
+    const rawProtocol = safeAttendance.protocol_number ?? safeAttendance.protocolo ?? null;
+    const protocolDisplay = formatProtocolDisplay(rawProtocol, 'Não informado');
+    const patientCodeDisplay = safePatient.code ? String(safePatient.code).trim() : '---';
+
+    const patientAge = calculateAge(safePatient.birth_date);
+
+    let docName = safeAttendance.requesting_doctor ? safeAttendance.requesting_doctor.toUpperCase() : '0000 - NÃO INFORMADO';
+    if (safeAttendance.requesting_doctor && safeAttendance.requesting_doctor_crm) {
+        docName += ` | CRM: ${safeAttendance.requesting_doctor_crm}`;
+    }
+
+    const obs = safeAttendance.observations ? safeAttendance.observations : '';
+    const dataAtend = formatDataBR(safeAttendance.attendance_date);
+    const horaAtend = safeAttendance.attendance_time || '';
+
+    let examesHtml = '';
+    for (let i = 0; i < safeExams.length; i += 2) {
+        const leftIndex = i;
+        const rightIndex = i + 1;
+
+        const leftExam = safeExams[leftIndex];
+        const rightExam = safeExams[rightIndex];
+
+        const leftNum = String(leftIndex + 1).padStart(2, '0');
+        const leftName = leftExam ? leftExam.name : '';
+
+        let rightNum = '';
+        let rightName = '';
+        if (rightExam) {
+            rightNum = String(rightIndex + 1).padStart(2, '0');
+            rightName = rightExam.name;
+        }
+
+        examesHtml += `
                 <tr>
                     <td style="width: 5%; border-right: 1px solid #000; padding: 4px;">${leftNum}</td>
                     <td style="width: 45%; border-right: 1px solid #000; padding: 4px;">${leftName}</td>
@@ -853,9 +1112,9 @@ export const gerarEImprimirProtocolo = (currentPatientData, attendanceData, exam
                     <td style="width: 45%; padding: 4px;">${rightName}</td>
                 </tr>
             `;
-        }
+    }
 
-        const html = `
+    return `
             <!DOCTYPE html>
             <html>
             <head>
@@ -863,7 +1122,8 @@ export const gerarEImprimirProtocolo = (currentPatientData, attendanceData, exam
                 <style>
                     body { font-family: Arial, sans-serif; font-size: 13px; color: #000; margin: 0; padding: 20px; }
                     .protocol-box { border: 2px solid #000; padding: 15px; width: 100%; max-width: 800px; margin: 0 auto; box-sizing: border-box; }
-                    .header-line { display: flex; justify-content: space-between; margin-bottom: 10px; font-weight: bold; font-size: 14px; }
+                    .header-line { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; font-weight: bold; font-size: 14px; }
+                    .patient-code-line { font-size: 11.5px; font-weight: normal; color: #222; margin-bottom: 8px; }
                     .info-line { margin-bottom: 6px; }
                     .divider { border-bottom: 1px solid #000; margin: 15px 0; }
                     .result-line { font-weight: bold; margin: 20px 0; font-size: 14px; }
@@ -881,14 +1141,15 @@ export const gerarEImprimirProtocolo = (currentPatientData, attendanceData, exam
             <body>
                 <div class="protocol-box">
                     <div class="header-line">
-                        <span>N.${currentPatientData.code || '---'}</span>
-                        <span>${attendanceData.attendance_origin || '---'}</span>
+                        <span>PROTOCOLO: ${protocolDisplay}</span>
+                        <span>${safeAttendance.attendance_origin || '---'}</span>
                     </div>
-                    <div class="info-line">Sr.(a) <strong>${currentPatientData.full_name || currentPatientData.name || '---'}</strong></div>
+                    <div class="patient-code-line">Cód. paciente: ${patientCodeDisplay}</div>
+                    <div class="info-line">Sr.(a) <strong>${safePatient.full_name || safePatient.name || '---'}</strong></div>
                     <div class="info-line">Convênio: SUS</div>
                     <div class="info-line">Idade: ${patientAge}</div>
                     <div class="info-line">Médico: ${docName}</div>
-                    <div class="info-line">Data: ${dataAtend} Hora: ${attendanceData.attendance_time}</div>
+                    <div class="info-line">Data: ${dataAtend} Hora: ${horaAtend}</div>
                     
                     <div class="divider"></div>
                     
@@ -915,6 +1176,15 @@ export const gerarEImprimirProtocolo = (currentPatientData, attendanceData, exam
             </body>
             </html>
         `;
+};
+
+export const gerarEImprimirProtocolo = (currentPatientData, attendanceData, examesSolicitados) => {
+    return new Promise((resolve) => {
+        const iframe = document.createElement('iframe');
+        iframe.style.display = 'none';
+        document.body.appendChild(iframe);
+
+        const html = buildComprovanteAtendimentoHtml(currentPatientData, attendanceData, examesSolicitados);
 
         const doc = iframe.contentWindow.document;
         doc.open();
@@ -932,7 +1202,7 @@ export const gerarEImprimirProtocolo = (currentPatientData, attendanceData, exam
             setTimeout(() => {
                 try { document.body.removeChild(iframe); } catch(e){}
                 resolve();
-            }, 500);
+            } , 500);
         }, 250);
     });
 };

@@ -195,37 +195,7 @@ class LaboratorioAtendimentoService {
         return parametrosPorExame;
     }
 
-    async gerarProximoProtocolo(anoAtual) {
-        const prefix = `LAB-${anoAtual}-`;
-        
-        const { data, error } = await supabase
-            .from('lab_attendances')
-            .select('protocol_number')
-            .like('protocol_number', `${prefix}%`)
-            .order('protocol_number', { ascending: false })
-            .limit(1);
-            
-        if (error) throw error;
-        
-        if (!data || data.length === 0) {
-            return `${prefix}0001`;
-        }
-        
-        const ultimoProtocolo = data[0].protocol_number;
-        const partes = ultimoProtocolo.split('-');
-        if (partes.length === 3) {
-            const numeroAtual = parseInt(partes[2], 10);
-            if (!isNaN(numeroAtual)) {
-                const proximoNumero = String(numeroAtual + 1).padStart(4, '0');
-                return `${prefix}${proximoNumero}`;
-            }
-        }
-        
-        return `${prefix}0001`; // fallback
-    }
-
     async salvarAtendimentoTransacional(dadosAtendimento, examesSelecionados) {
-        const anoAtual = new Date().getFullYear();
         let protocoloFinal = null;
         let attendanceId = null;
         
@@ -252,57 +222,37 @@ class LaboratorioAtendimentoService {
                 }
             }
 
-            // Geração de Protocolo com Retry
-            let retries = 0;
-            let successAttendance = false;
-            
-            while (retries < 5 && !successAttendance) {
-                protocoloFinal = await this.gerarProximoProtocolo(anoAtual);
-                
-                const attendancePayload = {
-                    tenant_id: LaboratorioAtendimentoService.TENANT_ID,
-                    protocol_number: protocoloFinal,
-                    patient_id: dadosAtendimento.patient_id,
-                    attendance_date: dadosAtendimento.attendance_date || null,
-                    attendance_time: dadosAtendimento.attendance_time || null,
-                    attendance_origin: dadosAtendimento.attendance_origin,
-                    requesting_doctor: dadosAtendimento.requesting_doctor || null,
-                    requesting_doctor_crm: dadosAtendimento.requesting_doctor_crm || null,
-                    agreement: 'SUS',
-                    delivery_location: 'CENTRAL',
-                    expected_delivery_date: dadosAtendimento.expected_delivery_date || null,
-                    fasting: dadosAtendimento.fasting || null,
-                    dum: dadosAtendimento.dum || null,
-                    diagnosis: dadosAtendimento.diagnosis || null,
-                    medications: dadosAtendimento.medications || null,
-                    observations: dadosAtendimento.observations || null,
-                    status: 'ABERTO'
-                };
+            // O banco aloca e grava o protocolo na mesma transação.
+            const attendancePayload = {
+                tenant_id: LaboratorioAtendimentoService.TENANT_ID,
+                patient_id: dadosAtendimento.patient_id,
+                attendance_date: dadosAtendimento.attendance_date || null,
+                attendance_time: dadosAtendimento.attendance_time || null,
+                attendance_origin: dadosAtendimento.attendance_origin,
+                requesting_doctor: dadosAtendimento.requesting_doctor || null,
+                requesting_doctor_crm: dadosAtendimento.requesting_doctor_crm || null,
+                agreement: 'SUS',
+                delivery_location: 'CENTRAL',
+                expected_delivery_date: dadosAtendimento.expected_delivery_date || null,
+                fasting: dadosAtendimento.fasting || null,
+                dum: dadosAtendimento.dum || null,
+                diagnosis: dadosAtendimento.diagnosis || null,
+                medications: dadosAtendimento.medications || null,
+                observations: dadosAtendimento.observations || null,
+                status: 'ABERTO'
+            };
 
-                const { data: attData, error: attError } = await supabase
-                    .from('lab_attendances')
-                    .insert([attendancePayload])
-                    .select('id')
-                    .single();
+            const { data: attData, error: attError } = await supabase
+                .rpc('rpc_lab_create_attendance_protocol', { p_payload: attendancePayload })
+                .single();
 
-                if (attError) {
-                    // Unique violation code
-                    if (attError.code === '23505') {
-                        retries++;
-                        continue;
-                    }
-                    console.error('[Lab] Erro ao criar atendimento:', attError);
-                    throw new Error('Não foi possível abrir o atendimento.');
-                }
-                
-                attendanceId = attData.id;
-                criados.attendanceId = attendanceId;
-                successAttendance = true;
+            if (attError) {
+                console.error('[Lab] Erro ao criar atendimento:', attError);
+                throw new Error('Não foi possível abrir o atendimento.');
             }
-
-            if (!successAttendance) {
-                throw new Error("Não foi possível gerar um protocolo único após várias tentativas.");
-            }
+            attendanceId = attData.id;
+            criados.attendanceId = attendanceId;
+            protocoloFinal = attData.protocol_number;
 
             // Cria Attendance Exams e Results
             for (const exame of examesSelecionados) {

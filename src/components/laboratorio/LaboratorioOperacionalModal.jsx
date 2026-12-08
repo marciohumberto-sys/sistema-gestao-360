@@ -4,7 +4,7 @@ import {
 } from 'lucide-react';
 import { laboratorioPacientesService } from '../../services/api/laboratorioPacientes.service';
 import { laboratorioAtendimentoService } from '../../services/api/laboratorioAtendimento.service';
-import { ATTENDANCE_ORIGINS, POSTOS_UNIDADES_ORDENADOS, TODAS_ORIGENS, normalizeString, gerarEImprimirProtocolo } from '../../utils/laboratorioHelpers';
+import { ATTENDANCE_ORIGINS, POSTOS_UNIDADES_ORDENADOS, TODAS_ORIGENS, normalizeString, formatProtocolDisplay, gerarEImprimirProtocolo } from '../../utils/laboratorioHelpers';
 import { useAuth } from '../../context/AuthContext';
 import { canWriteLaboratorio } from '../../utils/laboratorioAcl';
 import PacienteForm, { initialFormData, validatePacienteForm, handlePacienteChange, normalizePacienteDataForSave, applyCpfMask, applyPhoneMask, applyCepMask } from './PacienteForm';
@@ -656,11 +656,22 @@ const LaboratorioOperacionalModal = ({ isOpen, onClose, initialPatient = null, o
             saveCachedAttendanceOrigin(attendanceData.attendance_origin);
             initialAttendanceOriginRef.current = attendanceData.attendance_origin;
             
-            await gerarEImprimirProtocolo(currentPatientData, attendanceData, examesSolicitados);
+            const persistedProtocol = result?.protocolo || null;
+            await gerarEImprimirProtocolo(
+                currentPatientData,
+                { ...attendanceData, protocol_number: persistedProtocol },
+                examesSolicitados
+            );
             
             if (onSuccess) {
                 isSuccessRef.current = true;
-                onSuccess(`Atendimento salvo com sucesso. Protocolo: ${result.protocolo}`);
+                const protocolDisplay = formatProtocolDisplay(persistedProtocol, '');
+                onSuccess(
+                    protocolDisplay
+                        ? `Atendimento salvo com sucesso. Protocolo: ${protocolDisplay}`
+                        : 'Atendimento salvo com sucesso.',
+                    { protocolo: persistedProtocol }
+                );
             }
             
         } catch (error) {
