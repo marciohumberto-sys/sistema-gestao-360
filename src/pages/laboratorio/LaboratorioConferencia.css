@@ -71,16 +71,21 @@
 
 .lab-conf-container .lab-filters-grid.lab-conf-filters-grid {
     display: grid;
-    grid-template-columns: 150px 160px minmax(220px, 1fr) 170px 165px 145px;
-    gap: 12px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
     align-items: end;
     width: 100%;
     box-sizing: border-box;
 }
 
-@media (max-width: 1199px) {
+.lab-conf-container .lab-filters-grid.lab-conf-filters-grid > * {
+    min-width: 0;
+}
+
+@media (min-width: 1360px) {
     .lab-conf-container .lab-filters-grid.lab-conf-filters-grid {
-        grid-template-columns: 1fr 1fr 1fr;
+        grid-template-columns: minmax(118px, 0.88fr) minmax(128px, 0.98fr) minmax(145px, 1.45fr) minmax(105px, 0.78fr) minmax(120px, 0.92fr) minmax(130px, 1fr) minmax(105px, 0.74fr);
+        gap: 10px;
     }
 }
 
@@ -94,6 +99,7 @@
     display: flex;
     flex-direction: column;
     gap: 0.4rem;
+    min-width: 0;
 }
 
 .lab-conf-container .lab-filter-group label {
@@ -107,10 +113,10 @@
 
 .lab-conf-container .lab-filter-group .lab-input,
 .lab-conf-container .lab-filter-group .lab-select {
-    padding: 0.5rem 1rem;
+    padding: 0.5rem 0.7rem;
     border: 1px solid #cbd5e1;
     border-radius: 8px;
-    font-size: 0.92rem;
+    font-size: 0.9rem;
     color: #1e293b;
     outline: none;
     background-color: #ffffff;
@@ -118,6 +124,7 @@
     height: 42px;
     box-sizing: border-box;
     width: 100%;
+    min-width: 0;
 }
 
 .lab-conf-container .lab-filter-group .lab-input:focus,
@@ -314,6 +321,20 @@
     font-weight: 600;
     border: 1px solid #e2e8f0;
     white-space: nowrap;
+}
+
+.lab-conf-card-badge.primary-protocol {
+    color: #1d4ed8;
+    background: #eff6ff;
+    border-color: #bfdbfe;
+    font-weight: 700;
+}
+
+.lab-conf-card-badge.secondary-code {
+    color: #64748b;
+    background: #f8fafc;
+    border-color: #e2e8f0;
+    font-weight: 500;
 }
 
 .lab-conf-btn-open-attendance {
@@ -528,6 +549,12 @@
     background: #fef2f2;
     color: #dc2626;
     border: 1px solid #fecaca;
+}
+
+.lab-conf-feedback-inline.info {
+    background: #eff6ff;
+    color: #1d4ed8;
+    border: 1px solid #bfdbfe;
 }
 
 .lab-conf-btn-confirm {

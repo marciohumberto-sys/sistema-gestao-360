@@ -5,6 +5,28 @@ import {
     isCitologiaExam,
     matchesExamCategory
 } from '../../utils/citologiaHelpers';
+import {
+    parseOperationalReference,
+    compareProtocolNumbers,
+    formatProtocolDisplay
+} from '../../utils/laboratorioHelpers';
+
+const OPERATIONAL_PROTOCOL_REGEX = /^(?:LAB-)?\d{4}-\d+$/i;
+
+export function compareConferenciaProtocolsDesc(protocolA, protocolB, idA = '', idB = '') {
+    const strA = protocolA === null || protocolA === undefined ? '' : String(protocolA).trim();
+    const strB = protocolB === null || protocolB === undefined ? '' : String(protocolB).trim();
+    const validA = OPERATIONAL_PROTOCOL_REGEX.test(strA);
+    const validB = OPERATIONAL_PROTOCOL_REGEX.test(strB);
+
+    if (validA && !validB) return -1;
+    if (!validA && validB) return 1;
+
+    const cmp = compareProtocolNumbers(strB, strA);
+    if (cmp !== 0) return cmp;
+
+    return String(idB || '').localeCompare(String(idA || ''));
+}
 
 const citologiaExamIdsCache = new Map();
 
@@ -57,285 +79,472 @@ export const laboratorioConferenciaService = {
         const [year, month, day] = parts;
         return `${day}/${month}/${year}`;
     },
-    getVizinhoConferencia: async (currentPatientCode, direction, statusFilter = 'TODOS', options = {}) => {
-        const activeCategory = normalizeConferenciaCategory(options?.categoria);
-        const tenantId = options?.tenantId || null;
+    getVizinhoConferencia: async (currentAttendanceId, direction, _statusFilter = 'TODOS', options = {}) => {
+        if (!currentAttendanceId) return null;
 
-        let citologiaExamIds = [];
-        if (activeCategory) {
-            citologiaExamIds = await resolveCitologiaExamIds(tenantId);
-            if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA && citologiaExamIds.length === 0) {
-                return null;
-            }
+        const normalizedDirection = String(direction || '').trim().toLowerCase();
+        if (normalizedDirection !== 'prev' && normalizedDirection !== 'next') {
+            throw new Error('Direção de navegação inválida. Use "prev" ou "next".');
         }
 
-        const BATCH_SIZE = 20;
-        let hasMore = true;
-        let referenceCode = currentPatientCode;
-        
-        while (hasMore) {
-            let patQuery = supabase.from('lab_patients').select('id, code');
-            
-            if (direction === 'next') {
-                patQuery = patQuery.lt('code', referenceCode).order('code', { ascending: false }).limit(BATCH_SIZE);
-            } else {
-                patQuery = patQuery.gt('code', referenceCode).order('code', { ascending: true }).limit(BATCH_SIZE);
-            }
-            
-            const { data: patients, error: patErr } = await patQuery;
-            if (patErr) throw patErr;
-            
-            if (!patients || patients.length === 0) return null;
-            
-            const patIds = patients.map(p => p.id);
-            
-            let attQuery = supabase.from('lab_attendances')
-                .select('id, protocol_number, patient_id, attendance_date')
-                .in('patient_id', patIds);
-                
-            const { data: attendances, error: attErr } = await attQuery;
+        const activeCategory = normalizeConferenciaCategory(options?.categoria) || LAB_EXAM_CATEGORIES.GERAIS;
+        let resolvedTenantId = options?.tenantId || null;
+
+        if (!resolvedTenantId) {
+            const { data: attRow, error: attErr } = await supabase
+                .from('lab_attendances')
+                .select('tenant_id')
+                .eq('id', currentAttendanceId)
+                .maybeSingle();
             if (attErr) throw attErr;
-            
-            if (attendances && attendances.length > 0) {
-                const attIds = attendances.map(a => a.id);
-                
-                let resQuery = supabase.from('lab_results')
-                    .select('attendance_id, exam_id, status')
-                    .in('attendance_id', attIds);
-
-                if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
-                    resQuery = resQuery.in('exam_id', citologiaExamIds);
-                } else if (activeCategory === LAB_EXAM_CATEGORIES.GERAIS && citologiaExamIds.length > 0) {
-                    resQuery = resQuery.not('exam_id', 'in', `(${citologiaExamIds.join(',')})`);
-                }
-                    
-                if (statusFilter === 'LIBERADO') {
-                    resQuery = resQuery.eq('status', 'LIBERADO');
-                } else if (statusFilter === 'TODOS') {
-                    resQuery = resQuery.in('status', ['DIGITADO', 'LIBERADO']);
-                } else {
-                    resQuery = resQuery.eq('status', 'DIGITADO');
-                }
-                
-                const { data: results, error: resErr } = await resQuery;
-                if (resErr) throw resErr;
-                
-                if (results && results.length > 0) {
-                    const examIds = [...new Set(results.map(r => r.exam_id))];
-                    
-                    const { data: exams, error: exErr } = await supabase.from('lab_exams')
-                        .select('id, code, requires_conference')
-                        .in('id', examIds)
-                        .eq('requires_conference', true);
-                        
-                    if (exErr) throw exErr;
-                    
-                    const filteredExams = activeCategory
-                        ? (exams || []).filter(e => matchesExamCategory(e.code, activeCategory))
-                        : (exams || []);
-
-                    if (filteredExams.length > 0) {
-                        const validExamIds = new Set(filteredExams.map(e => e.id));
-                        
-                        for (const pat of patients) {
-                            const patAtts = attendances
-                                .filter(a => a.patient_id === pat.id)
-                                .sort((a, b) => new Date(b.attendance_date || 0) - new Date(a.attendance_date || 0));
-                            for (const att of patAtts) {
-                                const patResults = results.filter(r => r.attendance_id === att.id);
-                                const hasValid = patResults.some(r => validExamIds.has(r.exam_id));
-                                if (hasValid) {
-                                    return { protocol_number: att.protocol_number, code: pat.code };
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            
-            if (patients.length < BATCH_SIZE) {
-                hasMore = false;
-            } else {
-                referenceCode = patients[patients.length - 1].code;
-            }
+            resolvedTenantId = attRow?.tenant_id || null;
         }
-        return null;
+
+        if (!resolvedTenantId) return null;
+
+        const { data, error } = await supabase.rpc('rpc_lab_get_adjacent_protocol', {
+            p_tenant_id: resolvedTenantId,
+            p_attendance_id: currentAttendanceId,
+            p_direction: normalizedDirection,
+            p_category: activeCategory,
+            p_context: 'CONFERENCIA'
+        });
+
+        if (error) {
+            console.error('[getVizinhoConferencia] Erro na RPC rpc_lab_get_adjacent_protocol:', error);
+            throw error;
+        }
+
+        const row = Array.isArray(data) ? data[0] : data;
+        if (!row || !row.attendance_id) return null;
+
+        return {
+            id: row.attendance_id,
+            attendance_id: row.attendance_id,
+            protocol_number: row.protocol_number
+        };
     },
 
     buscarExamesParaConferencia: async (filters = {}) => {
         try {
             const activeCategory = normalizeConferenciaCategory(filters.categoria);
-            let citologiaExamIds = [];
-            if (activeCategory) {
-                citologiaExamIds = await resolveCitologiaExamIds(filters.tenantId || null);
-                if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA && citologiaExamIds.length === 0) {
-                    const empty = [];
-                    empty.totalAttendancesReal = 0;
-                    return empty;
+            const tenantId = filters.tenantId || null;
+            const exactAttendanceId = filters.attendanceId || null;
+            const statusFilter = filters.status || 'DIGITADO';
+
+            const hasExplicitLimit = filters.limit !== undefined && filters.limit !== null;
+            const pageOffset = Math.max(0, parseInt(filters.offset ?? 0, 10) || 0);
+            const pageLimit = hasExplicitLimit
+                ? Math.min(999, Math.max(1, parseInt(filters.limit, 10) || 25))
+                : 1000;
+
+            const makeEmptyResult = () => {
+                const empty = [];
+                empty.totalAttendancesReal = 0;
+                empty.hasMore = false;
+                empty.nextOffset = pageOffset;
+                empty.loadedAttendancesCount = 0;
+                return empty;
+            };
+
+            const applyStatusToResultsQuery = (q) => {
+                if (statusFilter === 'LIBERADO') return q.eq('status', 'LIBERADO');
+                if (statusFilter === 'TODOS') return q.in('status', ['DIGITADO', 'LIBERADO']);
+                return q.eq('status', 'DIGITADO');
+            };
+
+            // =========================================================================
+            // CAMINHO RÁPIDO 1: Abertura exata de 1 atendimento por UUID + tenant (Setas)
+            // Executa apenas 2 ondas paralelas (Promise.all), sem varredura da fila e
+            // sem contagem redundante de lab_result_values.
+            // =========================================================================
+            if (exactAttendanceId) {
+                let exactAttQuery = supabase
+                    .from('lab_attendances')
+                    .select('id, tenant_id, protocol_number, patient_id, attendance_date, attendance_time, requesting_doctor, delivery_location, agreement, attendance_origin')
+                    .eq('id', exactAttendanceId);
+                let exactResQuery = supabase
+                    .from('lab_results')
+                    .select('id, tenant_id, attendance_id, exam_id, status, created_at, checked_by, released_by, responsible_name')
+                    .eq('attendance_id', exactAttendanceId);
+
+                if (tenantId) {
+                    exactAttQuery = exactAttQuery.eq('tenant_id', tenantId);
+                    exactResQuery = exactResQuery.eq('tenant_id', tenantId);
                 }
+                exactResQuery = applyStatusToResultsQuery(exactResQuery);
+
+                const [attResp, resResp] = await Promise.all([exactAttQuery, exactResQuery]);
+                if (attResp.error) throw attResp.error;
+                if (resResp.error) throw resResp.error;
+
+                const attendances = attResp.data || [];
+                if (attendances.length === 0) return makeEmptyResult();
+
+                const effectiveTenantId = tenantId || attendances[0]?.tenant_id || null;
+                let results = (resResp.data || []).filter(
+                    r => !effectiveTenantId || !r.tenant_id || r.tenant_id === effectiveTenantId
+                );
+                if (results.length === 0) return makeEmptyResult();
+
+                const uniquePatIds = [...new Set(attendances.map(a => a.patient_id).filter(Boolean))];
+                const examIds = [...new Set(results.map(r => r.exam_id).filter(Boolean))];
+
+                const patPromise = uniquePatIds.length > 0
+                    ? (() => {
+                        let q = supabase
+                            .from('lab_patients')
+                            .select('id, code, full_name, birth_date, sex, cns, cpf')
+                            .in('id', uniquePatIds);
+                        if (effectiveTenantId) q = q.eq('tenant_id', effectiveTenantId);
+                        return q;
+                    })()
+                    : Promise.resolve({ data: [], error: null });
+
+                const exPromise = examIds.length > 0
+                    ? (() => {
+                        let q = supabase
+                            .from('lab_exams')
+                            .select('id, code, name, material, method, requires_conference')
+                            .in('id', examIds);
+                        if (effectiveTenantId) q = q.eq('tenant_id', effectiveTenantId);
+                        return q;
+                    })()
+                    : Promise.resolve({ data: [], error: null });
+
+                const [patResp, exResp] = await Promise.all([patPromise, exPromise]);
+                if (patResp.error) throw patResp.error;
+                if (exResp.error) throw exResp.error;
+
+                const patients = patResp.data || [];
+                const exams = (exResp.data || []).filter(e => {
+                    if (e.requires_conference !== true) return false;
+                    return activeCategory ? matchesExamCategory(e.code, activeCategory) : true;
+                });
+
+                const validExamIds = new Set(exams.map(e => e.id));
+                results = results.filter(r => validExamIds.has(r.exam_id));
+                if (results.length === 0) return makeEmptyResult();
+
+                const patientMap = Object.fromEntries(patients.map(p => [p.id, p]));
+                const attendanceMap = Object.fromEntries(attendances.map(a => [a.id, a]));
+                const examMap = Object.fromEntries(exams.map(e => [e.id, e]));
+
+                const fila = results.map(r => {
+                    const att = attendanceMap[r.attendance_id];
+                    const pat = patientMap[att?.patient_id];
+                    const ex = examMap[r.exam_id];
+                    if (!att || !pat || !ex) return null;
+
+                    let idade = '';
+                    if (pat.birth_date) {
+                        const diff_ms = Date.now() - new Date(pat.birth_date).getTime();
+                        const age_dt = new Date(diff_ms);
+                        idade = Math.abs(age_dt.getUTCFullYear() - 1970) + ' anos';
+                    }
+
+                    return {
+                        id: r.id,
+                        attendance_id: att.id,
+                        tenant_id: att.tenant_id || r.tenant_id || effectiveTenantId || null,
+                        protocolo: att.protocol_number,
+                        protocoloDisplay: formatProtocolDisplay(att.protocol_number),
+                        pacienteCode: pat.code,
+                        pacienteNome: pat.full_name,
+                        pacienteIdade: idade,
+                        pacienteSexo: pat.sex === 'F' ? 'Feminino' : pat.sex === 'M' ? 'Masculino' : pat.sex,
+                        pacienteDataNasc: pat.birth_date || null,
+                        pacienteSexoRaw: pat.sex || null,
+                        pacienteCns: pat.cns || null,
+                        pacienteCpf: pat.cpf || null,
+                        convenio: att.agreement,
+                        local_entrega: att.delivery_location,
+                        medico: att.requesting_doctor,
+                        attendance_origin: att.attendance_origin,
+                        exameId: ex.id,
+                        exameCodigo: ex.code,
+                        exameNome: ex.name,
+                        exameMaterial: ex.material,
+                        exameMetodo: ex.method,
+                        dataAtendimento: laboratorioConferenciaService.formatDateOnly(att.attendance_date),
+                        status: r.status,
+                        checked_by: r.checked_by,
+                        released_by: r.released_by,
+                        responsible_name: r.responsible_name,
+                        parametros: 0
+                    };
+                }).filter(Boolean);
+
+                fila.hasMore = false;
+                fila.nextOffset = 1;
+                fila.loadedAttendancesCount = 1;
+                fila.totalAttendancesReal = fila.length > 0 ? 1 : 0;
+                return fila;
             }
 
+            // =========================================================================
+            // CAMINHO RÁPIDO 2: Listagem paginada progressiva da fila (ex.: 25 por lote)
+            // Ordenada numericamente por protocolo no banco ANTES do OFFSET/LIMIT.
+            // =========================================================================
             let patients = [];
-            let matchedPatientIds = new Set();
+            let matchedPatientIds = null;
 
-            // Passo 1A: Buscar pacientes primeiro se houver filtro
-            if (filters.patient || filters.patientCode) {
-                let patQuery = supabase.from('lab_patients').select('id, code, full_name, birth_date, sex, cns, cpf');
-                if (filters.patient) {
-                    patQuery = patQuery.ilike('full_name', `%${filters.patient.trim()}%`);
+            const cleanPatient = typeof filters.patient === 'string' ? filters.patient.trim() : '';
+            const cleanPatientCode = filters.patientCode !== undefined && filters.patientCode !== null
+                ? String(filters.patientCode).trim()
+                : '';
+
+            if (cleanPatient || cleanPatientCode) {
+                let patQuery = supabase
+                    .from('lab_patients')
+                    .select('id, code, full_name, birth_date, sex, cns, cpf');
+                if (tenantId) {
+                    patQuery = patQuery.eq('tenant_id', tenantId);
                 }
-                if (filters.patientCode) {
-                    patQuery = patQuery.eq('code', String(filters.patientCode).trim());
+                if (cleanPatient) {
+                    patQuery = patQuery.ilike('full_name', `%${cleanPatient}%`);
+                }
+                if (cleanPatientCode) {
+                    patQuery = patQuery.eq('code', cleanPatientCode);
                 }
                 const { data: patData, error: patError } = await patQuery;
                 if (patError) throw patError;
-                
+
                 patients = patData || [];
-                if (patients.length === 0) {
-                    const empty = [];
-                    empty.totalAttendancesReal = 0;
-                    return empty;
+                if (patients.length === 0) return makeEmptyResult();
+                matchedPatientIds = patients.map(p => p.id);
+            }
+
+            const rawProtocolFilter = typeof (filters.protocol ?? filters.protocolo) === 'string'
+                ? String(filters.protocol ?? filters.protocolo).trim()
+                : '';
+
+            let protocolYear = null;
+            let protocolSequence = null;
+            let protocolExact = null;
+
+            if (rawProtocolFilter) {
+                const parsedProtocol = parseOperationalReference(rawProtocolFilter);
+                if (parsedProtocol.kind === 'FULL_PROTOCOL' || parsedProtocol.kind === 'SHORT_PROTOCOL') {
+                    protocolYear = parsedProtocol.year;
+                    protocolSequence = parsedProtocol.sequence;
+                } else if (parsedProtocol.kind === 'NUMERIC_AMBIGUOUS') {
+                    protocolSequence = parsedProtocol.sequence;
+                } else if (parsedProtocol.kind === 'OTHER') {
+                    protocolExact = parsedProtocol.normalized;
                 }
-                
-                patients.forEach(p => matchedPatientIds.add(p.id));
             }
 
-            // Passo 1B: Filtrar atendimentos com inner join no lab_results e lab_patients
-            const statusFilter = filters.status;
-            let selectStr = 'id, protocol_number, patient_id, attendance_date, requesting_doctor, delivery_location, agreement, attendance_origin, lab_results!inner(status, exam_id), lab_patients!inner(code)';
-            
-            // Query para contar o total real (independente do limite de 1000 registros do PostgREST)
-            let countQuery = supabase.from('lab_attendances').select('id, lab_results!inner(status, exam_id), lab_patients!inner(code)', { count: 'exact', head: true });
-            
-            let attendancesQuery = supabase.from('lab_attendances').select(selectStr);
-            
-            if (filters.protocol) {
-                attendancesQuery = attendancesQuery.ilike('protocol_number', `%${filters.protocol}%`);
-                countQuery = countQuery.ilike('protocol_number', `%${filters.protocol}%`);
-            }
-            if (filters.date) {
-                attendancesQuery = attendancesQuery.gte('attendance_date', `${filters.date}T00:00:00Z`).lte('attendance_date', `${filters.date}T23:59:59Z`);
-                countQuery = countQuery.gte('attendance_date', `${filters.date}T00:00:00Z`).lte('attendance_date', `${filters.date}T23:59:59Z`);
-            }
-            if (filters.attendance_origin) {
-                attendancesQuery = attendancesQuery.eq('attendance_origin', filters.attendance_origin);
-                countQuery = countQuery.eq('attendance_origin', filters.attendance_origin);
-            }
-            if (matchedPatientIds.size > 0) {
-                attendancesQuery = attendancesQuery.in('patient_id', Array.from(matchedPatientIds));
-                countQuery = countQuery.in('patient_id', Array.from(matchedPatientIds));
-            }
+            const cleanDate = typeof filters.date === 'string' && filters.date.trim()
+                ? filters.date.trim()
+                : null;
 
-            // Aplicar o filtro de categoria diretamente no inner join de lab_results antes dos limites do banco
-            if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
-                attendancesQuery = attendancesQuery.in('lab_results.exam_id', citologiaExamIds);
-                countQuery = countQuery.in('lab_results.exam_id', citologiaExamIds);
-            } else if (activeCategory === LAB_EXAM_CATEGORIES.GERAIS && citologiaExamIds.length > 0) {
-                attendancesQuery = attendancesQuery.not('lab_results.exam_id', 'in', `(${citologiaExamIds.join(',')})`);
-                countQuery = countQuery.not('lab_results.exam_id', 'in', `(${citologiaExamIds.join(',')})`);
-            }
+            // Solicita pageLimit + 1 quando paginado para detectar `hasMore` sem COUNT(*) global
+            const rpcFetchLimit = hasExplicitLimit ? Math.min(1000, pageLimit + 1) : 1000;
+            let attendances = [];
+            let hasMore = false;
 
-            // Aplicar o filtro de status diretamente na raiz
-            if (statusFilter === 'LIBERADO') {
-                attendancesQuery = attendancesQuery.eq('lab_results.status', 'LIBERADO');
-                countQuery = countQuery.eq('lab_results.status', 'LIBERADO');
-            } else if (statusFilter === 'TODOS') {
-                attendancesQuery = attendancesQuery.in('lab_results.status', ['DIGITADO', 'LIBERADO']);
-                countQuery = countQuery.in('lab_results.status', ['DIGITADO', 'LIBERADO']);
+            const { data: rpcAttendances, error: rpcErr } = await supabase.rpc('rpc_lab_list_attendances_by_protocol', {
+                p_tenant_id: tenantId,
+                p_context: 'CONFERENCIA',
+                p_category: activeCategory || null,
+                p_conference_status: statusFilter,
+                p_date_from: cleanDate,
+                p_date_to: cleanDate,
+                p_patient_ids: matchedPatientIds,
+                p_attendance_origin: filters.attendance_origin || null,
+                p_attendance_id: null,
+                p_protocol_year: protocolYear,
+                p_protocol_sequence: protocolSequence,
+                p_protocol_exact: protocolExact,
+                p_offset: pageOffset,
+                p_limit: rpcFetchLimit
+            });
+
+            if (rpcErr) {
+                if (rpcErr.code === 'PGRST202') {
+                    console.warn('[LAB][CONFERENCIA] RPC rpc_lab_list_attendances_by_protocol ausente no banco; aplicando fallback local.');
+                    let citologiaExamIds = [];
+                    if (activeCategory) {
+                        citologiaExamIds = await resolveCitologiaExamIds(tenantId);
+                        if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA && citologiaExamIds.length === 0) {
+                            return makeEmptyResult();
+                        }
+                    }
+
+                    let fbQuery = supabase
+                        .from('lab_attendances')
+                        .select('id, tenant_id, protocol_number, patient_id, attendance_date, attendance_time, requesting_doctor, delivery_location, agreement, attendance_origin, lab_results!inner(status, exam_id)');
+
+                    if (tenantId) fbQuery = fbQuery.eq('tenant_id', tenantId);
+                    if (cleanDate) fbQuery = fbQuery.eq('attendance_date', cleanDate);
+                    if (filters.attendance_origin) fbQuery = fbQuery.eq('attendance_origin', filters.attendance_origin);
+                    if (matchedPatientIds && matchedPatientIds.length > 0) fbQuery = fbQuery.in('patient_id', matchedPatientIds);
+
+                    if (protocolExact) {
+                        fbQuery = fbQuery.ilike('protocol_number', protocolExact);
+                    } else if (protocolYear !== null && protocolSequence !== null) {
+                        const paddedSeq = String(protocolSequence).padStart(4, '0');
+                        const rawSeq = String(protocolSequence);
+                        const candidates = Array.from(new Set([
+                            `LAB-${protocolYear}-${paddedSeq}`,
+                            `LAB-${protocolYear}-${rawSeq}`,
+                            `${protocolYear}-${paddedSeq}`,
+                            `${protocolYear}-${rawSeq}`
+                        ]));
+                        fbQuery = fbQuery.in('protocol_number', candidates);
+                    } else if (protocolSequence !== null) {
+                        const paddedSeq = String(protocolSequence).padStart(4, '0');
+                        const rawSeq = String(protocolSequence);
+                        const orFilters = Array.from(new Set([
+                            `protocol_number.ilike.%-${paddedSeq}`,
+                            `protocol_number.ilike.%-${rawSeq}`
+                        ]));
+                        fbQuery = fbQuery.or(orFilters.join(','));
+                    }
+
+                    if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
+                        fbQuery = fbQuery.in('lab_results.exam_id', citologiaExamIds);
+                    } else if (activeCategory === LAB_EXAM_CATEGORIES.GERAIS && citologiaExamIds.length > 0) {
+                        fbQuery = fbQuery.not('lab_results.exam_id', 'in', `(${citologiaExamIds.join(',')})`);
+                    }
+
+                    if (statusFilter === 'LIBERADO') {
+                        fbQuery = fbQuery.eq('lab_results.status', 'LIBERADO');
+                    } else if (statusFilter === 'TODOS') {
+                        fbQuery = fbQuery.in('lab_results.status', ['DIGITADO', 'LIBERADO']);
+                    } else {
+                        fbQuery = fbQuery.eq('lab_results.status', 'DIGITADO');
+                    }
+
+                    const { data: fbData, error: fbErr } = await fbQuery;
+                    if (fbErr) throw fbErr;
+
+                    let fbCleaned = (fbData || []).map(att => {
+                        const { lab_results: _ignored, ...rest } = att;
+                        return rest;
+                    });
+
+                    if (protocolYear !== null || protocolSequence !== null) {
+                        fbCleaned = fbCleaned.filter(att => {
+                            const parsed = parseOperationalReference(att?.protocol_number);
+                            if (parsed.kind !== 'FULL_PROTOCOL' && parsed.kind !== 'SHORT_PROTOCOL') return false;
+                            if (protocolYear !== null && parsed.year !== protocolYear) return false;
+                            if (protocolSequence !== null && parsed.sequence !== protocolSequence) return false;
+                            return true;
+                        });
+                    }
+
+                    fbCleaned.sort((a, b) => compareConferenciaProtocolsDesc(a?.protocol_number, b?.protocol_number, a?.id, b?.id));
+                    const sliced = fbCleaned.slice(pageOffset, pageOffset + rpcFetchLimit);
+                    if (hasExplicitLimit && sliced.length > pageLimit) {
+                        hasMore = true;
+                        attendances = sliced.slice(0, pageLimit);
+                    } else {
+                        hasMore = !hasExplicitLimit && sliced.length >= 1000;
+                        attendances = sliced;
+                    }
+                } else {
+                    throw rpcErr;
+                }
             } else {
-                attendancesQuery = attendancesQuery.eq('lab_results.status', 'DIGITADO');
-                countQuery = countQuery.eq('lab_results.status', 'DIGITADO');
+                const rawBatch = rpcAttendances || [];
+                if (hasExplicitLimit && rawBatch.length > pageLimit) {
+                    hasMore = true;
+                    attendances = rawBatch.slice(0, pageLimit);
+                } else {
+                    hasMore = !hasExplicitLimit && rawBatch.length >= 1000;
+                    attendances = rawBatch;
+                }
             }
-            
-            // Garantir ordenação decrescente por código no banco antes de qualquer limite de paginação (1000)
-            attendancesQuery = attendancesQuery.order('lab_patients(code)', { ascending: false });
-            
-            const [attRes, countRes] = await Promise.all([attendancesQuery, countQuery]);
-            if (attRes.error) throw attRes.error;
-            
-            const attendances = attRes.data;
-            const totalAttendances = countRes.count || 0;
-            if (!attendances || attendances.length === 0) {
-                const empty = [];
-                empty.totalAttendancesReal = 0;
-                return empty;
-            }
-            
-            let filteredAttendances = attendances;
 
-            // Passo 1C: Buscar pacientes caso não tenham sido buscados no passo 1A
-            if (matchedPatientIds.size === 0) {
-                const uniquePatIds = [...new Set(attendances.map(a => a.patient_id).filter(Boolean))];
+            if (!attendances || attendances.length === 0) return makeEmptyResult();
+
+            const effectiveTenantId = tenantId || attendances[0]?.tenant_id || null;
+            const filteredAttendances = attendances;
+            const attIds = filteredAttendances.map(a => a.id);
+
+            // Passo 2: Buscar pacientes (se ainda não buscados) e resultados EM PARALELO
+            const fetchPatientsParallel = async () => {
+                if (matchedPatientIds) return patients;
+                const uniquePatIds = [...new Set(filteredAttendances.map(a => a.patient_id).filter(Boolean))];
+                if (uniquePatIds.length === 0) return [];
+                const promises = [];
                 for (let i = 0; i < uniquePatIds.length; i += 100) {
                     const chunk = uniquePatIds.slice(i, i + 100);
-                    const { data: patData, error: patError } = await supabase
+                    let q = supabase
                         .from('lab_patients')
                         .select('id, code, full_name, birth_date, sex, cns, cpf')
                         .in('id', chunk);
+                    if (effectiveTenantId) q = q.eq('tenant_id', effectiveTenantId);
+                    promises.push(q);
+                }
+                const responses = await Promise.all(promises);
+                const list = [];
+                for (const { data: patData, error: patError } of responses) {
                     if (patError) throw patError;
-                    if (patData) patients = patients.concat(patData);
+                    if (patData) list.push(...patData);
                 }
-            }
-            if (filteredAttendances.length === 0) {
-                const empty = [];
-                empty.totalAttendancesReal = 0;
-                return empty;
-            }
+                return list;
+            };
 
-            const attIds = filteredAttendances.map(a => a.id);
-
-            // Passo 2: Buscar resultados (exames) com status e categoria filtrados
-            
-            let results = [];
-            for (let i = 0; i < attIds.length; i += 100) {
-                const chunk = attIds.slice(i, i + 100);
-                let query = supabase
-                    .from('lab_results')
-                    .select('id, attendance_id, exam_id, status, created_at, checked_by, released_by, responsible_name')
-                    .in('attendance_id', chunk);
-
-                if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
-                    query = query.in('exam_id', citologiaExamIds);
-                } else if (activeCategory === LAB_EXAM_CATEGORIES.GERAIS && citologiaExamIds.length > 0) {
-                    query = query.not('exam_id', 'in', `(${citologiaExamIds.join(',')})`);
+            const fetchResultsParallel = async () => {
+                const promises = [];
+                for (let i = 0; i < attIds.length; i += 100) {
+                    const chunk = attIds.slice(i, i + 100);
+                    let q = supabase
+                        .from('lab_results')
+                        .select('id, tenant_id, attendance_id, exam_id, status, created_at, checked_by, released_by, responsible_name')
+                        .in('attendance_id', chunk);
+                    if (effectiveTenantId) q = q.eq('tenant_id', effectiveTenantId);
+                    q = applyStatusToResultsQuery(q);
+                    promises.push(q);
                 }
-
-                // Filtro de status
-                if (statusFilter === 'LIBERADO') {
-                    query = query.eq('status', 'LIBERADO');
-                } else if (statusFilter === 'TODOS') {
-                    query = query.in('status', ['DIGITADO', 'LIBERADO']);
-                } else {
-                    // Padrão: Apenas DIGITADOS na Conferência
-                    query = query.eq('status', 'DIGITADO');
+                const responses = await Promise.all(promises);
+                const list = [];
+                for (const { data: resData, error: resError } of responses) {
+                    if (resError) throw resError;
+                    if (resData) list.push(...resData);
                 }
+                return list;
+            };
 
+            const [loadedPatients, loadedResults] = await Promise.all([
+                fetchPatientsParallel(),
+                fetchResultsParallel()
+            ]);
 
-                const { data: resData, error: resError } = await query;
-                if (resError) throw resError;
-                if (resData) results = results.concat(resData);
-            }
-            
+            patients = loadedPatients;
+            let results = loadedResults;
+
             if (results.length === 0) {
-                const empty = [];
-                empty.totalAttendancesReal = 0;
+                const empty = makeEmptyResult();
+                empty.hasMore = hasMore;
+                empty.nextOffset = pageOffset + filteredAttendances.length;
                 return empty;
             }
 
-            // Passo 3: Buscar exames correspondentes
-            const examIds = [...new Set(results.map(r => r.exam_id))];
-            let exams = [];
+            // Passo 3: Buscar catálogo dos exames correspondentes em paralelo
+            const examIds = [...new Set(results.map(r => r.exam_id).filter(Boolean))];
+            const examPromises = [];
             for (let i = 0; i < examIds.length; i += 100) {
                 const chunk = examIds.slice(i, i + 100);
-                const { data: exData, error: exError } = await supabase
+                let exChunkQuery = supabase
                     .from('lab_exams')
                     .select('id, code, name, material, method, requires_conference')
                     .in('id', chunk);
+                if (effectiveTenantId) {
+                    exChunkQuery = exChunkQuery.eq('tenant_id', effectiveTenantId);
+                }
+                examPromises.push(exChunkQuery);
+            }
+            const examResponses = await Promise.all(examPromises);
+            let exams = [];
+            for (const { data: exData, error: exError } of examResponses) {
                 if (exError) throw exError;
-                if (exData) exams = exams.concat(exData);
+                if (exData) exams.push(...exData);
             }
 
-            // Exige conferência + filtro defensivo por código da categoria ativa
             exams = exams.filter(e => {
                 if (e.requires_conference !== true) return false;
                 if (activeCategory) {
@@ -344,24 +553,20 @@ export const laboratorioConferenciaService = {
                 return true;
             });
 
-            const validExamIds = exams.map(e => e.id);
-            results = results.filter(r => validExamIds.includes(r.exam_id));
+            const validExamIds = new Set(exams.map(e => e.id));
+            results = results.filter(r => validExamIds.has(r.exam_id));
 
             if (results.length === 0) {
-                const empty = [];
-                empty.totalAttendancesReal = 0;
+                const empty = makeEmptyResult();
+                empty.hasMore = hasMore;
+                empty.nextOffset = pageOffset + filteredAttendances.length;
                 return empty;
             }
 
-            // Passo 4: Mapeamento final da fila de exames
-            const patientMap = {};
-            patients.forEach(p => patientMap[p.id] = p);
-            
-            const attendanceMap = {};
-            filteredAttendances.forEach(a => attendanceMap[a.id] = a);
-            
-            const examMap = {};
-            exams.forEach(e => examMap[e.id] = e);
+            // Passo 4: Mapeamento final da fila propagando attendance_id e tenant_id (sem varrer lab_result_values)
+            const patientMap = Object.fromEntries(patients.map(p => [p.id, p]));
+            const attendanceMap = Object.fromEntries(filteredAttendances.map(a => [a.id, a]));
+            const examMap = Object.fromEntries(exams.map(e => [e.id, e]));
 
             const fila = results.map(r => {
                 const att = attendanceMap[r.attendance_id];
@@ -378,8 +583,11 @@ export const laboratorioConferenciaService = {
                 }
 
                 return {
-                    id: r.id, 
+                    id: r.id,
+                    attendance_id: att.id,
+                    tenant_id: att.tenant_id || r.tenant_id || effectiveTenantId || null,
                     protocolo: att.protocol_number,
+                    protocoloDisplay: formatProtocolDisplay(att.protocol_number),
                     pacienteCode: pat.code,
                     pacienteNome: pat.full_name,
                     pacienteIdade: idade,
@@ -406,27 +614,15 @@ export const laboratorioConferenciaService = {
                 };
             }).filter(Boolean);
 
-            // Fetch parameter counts
-            const resultIds = fila.map(f => f.id);
-            if(resultIds.length > 0) {
-                 const { data: valData } = await supabase.from('lab_result_values').select('result_id').in('result_id', resultIds);
-                 if(valData) {
-                      const counts = {};
-                      valData.forEach(v => { counts[v.result_id] = (counts[v.result_id] || 0) + 1; });
-                      fila.forEach(f => { f.parametros = counts[f.id] || 0; });
-                 }
-            }
+            fila.sort((a, b) =>
+                compareConferenciaProtocolsDesc(a.protocolo, b.protocolo, a.attendance_id, b.attendance_id)
+            );
 
-            fila.sort((a, b) => {
-                const codeA = parseInt(a.pacienteCode, 10) || 0;
-                const codeB = parseInt(b.pacienteCode, 10) || 0;
-                return codeB - codeA;
-            });
-
-            const distinctAttendancesInFila = new Set(fila.map(f => f.protocolo)).size;
-            fila.totalAttendancesReal = attendances.length >= 1000
-                ? Math.max(totalAttendances, distinctAttendancesInFila)
-                : distinctAttendancesInFila;
+            const distinctAttendancesInFila = new Set(fila.map(f => f.attendance_id || f.protocolo)).size;
+            fila.hasMore = hasMore;
+            fila.nextOffset = pageOffset + filteredAttendances.length;
+            fila.loadedAttendancesCount = filteredAttendances.length;
+            fila.totalAttendancesReal = hasMore ? null : distinctAttendancesInFila;
 
             return fila;
         } catch (error) {

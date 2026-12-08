@@ -7,7 +7,7 @@ import {
     Edit2, Save, X, FileText, RotateCcw
 } from 'lucide-react';
 import './LaboratorioConferencia.css';
-import { laboratorioConferenciaService } from '../../services/api/laboratorioConferencia.service';
+import { laboratorioConferenciaService, compareConferenciaProtocolsDesc } from '../../services/api/laboratorioConferencia.service';
 import { useAuth } from '../../context/AuthContext';
 import { canWriteLaboratorio } from '../../utils/laboratorioAcl';
 import { laboratorioResultadosService } from '../../services/api/laboratorioResultados.service';
@@ -23,7 +23,9 @@ import {
     expandRcText,
     isCalculatedParameter,
     applyExamCalculations,
-    normalizeLabNumericInput
+    normalizeLabNumericInput,
+    formatProtocolDisplay,
+    parseOperationalReference
 } from '../../utils/laboratorioHelpers';
 import { 
     isUriExam, 
@@ -84,33 +86,50 @@ const getPatientSexGroup = (protocol) => {
 const LaboratorioConferencia = () => {
     const [searchFilters, setSearchFilters] = useState({
         date: '',
+        protocol: '',
         patient: '',
         patientCode: '',
         attendance_origin: '',
         status: 'TODOS'
     });
 
-    const { tenantLink, isSuperAdmin, authUser } = useAuth();
+    const { tenantLink, isSuperAdmin, authUser, loading: authLoading } = useAuth();
     const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
     const currentUserRole = isSuperAdmin ? 'SUPERADMIN' : String(tenantLink?.role || tenantLink?.profile || '').trim().toUpperCase();
-    const currentTenantId = tenantLink?.tenant_id || tenantLink?.id || null;
 
     const [activeCategory, setActiveCategory] = useState(LAB_EXAM_CATEGORIES.GERAIS);
     const activeCategoryRef = useRef(LAB_EXAM_CATEGORIES.GERAIS);
     const searchRequestIdRef = useRef(0);
     const detailRequestIdRef = useRef(0);
-    
-    
+    const initialSearchDoneRef = useRef(false);
+    const activeQueueFiltersRef = useRef(null);
+    const navigatingLockRef = useRef(false);
 
     const [localSearch, setLocalSearch] = useState('');
     const [selectedProtocol, setSelectedProtocol] = useState(null);
-    
+    const [navigatingDirection, setNavigatingDirection] = useState(null); // 'prev' | 'next' | null
+
+    const [isEditingProtocol, setIsEditingProtocol] = useState(false);
+    const [directProtocolValue, setDirectProtocolValue] = useState('');
+    const directProtocolRef = useRef(null);
+
+    const [isEditingPatientCode, setIsEditingPatientCode] = useState(false);
+    const [directPatientCodeValue, setDirectPatientCodeValue] = useState('');
+    const directPatientCodeRef = useRef(null);
+
+    const [disambiguationOptions, setDisambiguationOptions] = useState(null);
+
+    const currentTenantId = tenantLink?.tenant_id || tenantLink?.id || selectedProtocol?.tenant_id || null;
+
     const queueListRef = useRef(null);
     const queueScrollPosRef = useRef(0);
     const sentinelRef = useRef(null);
 
     const PAGE_SIZE = 25;
     const [displayedCount, setDisplayedCount] = useState(PAGE_SIZE);
+    const [queueNextOffset, setQueueNextOffset] = useState(0);
+    const [queueHasMore, setQueueHasMore] = useState(false);
+    const [loadingMoreQueue, setLoadingMoreQueue] = useState(false);
 
     const [loading, setLoading] = useState(false);
     const [searchResults, setSearchResults] = useState([]);
@@ -135,6 +154,7 @@ const LaboratorioConferencia = () => {
 
     const activeExamTabRef = useRef(null);
     const handleConfirmarConferenciaRef = useRef(null);
+    const handleNavigateProtocolRef = useRef(null);
     const examTabsRef = useRef(null);
     const [tabScrollState, setTabScrollState] = useState({
         hasOverflow: false,
@@ -223,29 +243,68 @@ const LaboratorioConferencia = () => {
         });
     };
 
-    // Initial load
+    // Carregamento inicial único após hidratação do vínculo de tenant
     useEffect(() => {
+        if (authLoading || initialSearchDoneRef.current) return;
+        initialSearchDoneRef.current = true;
         handleSearch();
-    }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [authLoading]);
 
     // Atalhos de teclado globais
     useEffect(() => {
         const handleKeyDown = (e) => {
             if (e.key === 'Escape') {
+                if (disambiguationOptions) {
+                    setDisambiguationOptions(null);
+                    return;
+                }
+                if (showReopenModal && !reopeningResult) {
+                    setShowReopenModal(false);
+                    return;
+                }
+                if (showUnsavedModal) {
+                    setShowUnsavedModal(false);
+                    setPendingAction(null);
+                    return;
+                }
                 if (editingParam) {
                     setEditingParam(null);
                 }
             }
             if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                if (showUnsavedModal) return;
+                if (showUnsavedModal || disambiguationOptions || showReopenModal) return;
                 if (!selectedExam || saving || returning || loadingDetails) return;
                 e.preventDefault();
                 handleConfirmarConferenciaRef.current?.();
+                return;
+            }
+            if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                if (showUnsavedModal || disambiguationOptions || showReopenModal) return;
+                if (!selectedProtocol || loading || saving || returning || reopeningResult) return;
+
+                const target = e.target;
+                const tagName = target?.tagName?.toLowerCase();
+                const isEditable =
+                    tagName === 'input' ||
+                    tagName === 'textarea' ||
+                    tagName === 'select' ||
+                    Boolean(target?.isContentEditable);
+
+                if (isEditable) return;
+
+                if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    handleNavigateProtocolRef.current?.('prev');
+                } else if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    handleNavigateProtocolRef.current?.('next');
+                }
             }
         };
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [showUnsavedModal, selectedExam, saving, returning, loadingDetails, editingParam]);
+    }, [showUnsavedModal, disambiguationOptions, showReopenModal, reopeningResult, selectedProtocol, selectedExam, loading, saving, returning, loadingDetails, editingParam]);
 
     // Scroll listeners das abas de exames no modo de conferência
     useEffect(() => {
@@ -269,7 +328,7 @@ const LaboratorioConferencia = () => {
             window.removeEventListener('resize', onScroll);
             if (ro) ro.disconnect();
         };
-    }, [selectedProtocol?.protocolo, selectedProtocol?.exams]);
+    }, [selectedProtocol?.attendance_id, selectedProtocol?.protocolo, selectedProtocol?.exams]);
 
     useEffect(() => {
         if (activeExamTabRef.current) {
@@ -308,22 +367,27 @@ const LaboratorioConferencia = () => {
         const term = removeAccents(lower);
 
         return categoryFiltered.filter(item => {
-            const p = removeAccents((item.protocolo || '').toLowerCase());
+            const pRaw = removeAccents((item.protocolo || '').toLowerCase());
+            const pFmt = removeAccents(formatProtocolDisplay(item.protocolo, '').toLowerCase());
+            const pCode = removeAccents(String(item.pacienteCode || '').toLowerCase());
             const n = removeAccents((item.pacienteNome || '').toLowerCase());
             const ec = removeAccents((item.exameCodigo || '').toLowerCase());
             const en = removeAccents((item.exameNome || '').toLowerCase());
             const cns = removeAccents((item.pacienteCns || '').toLowerCase());
             const cpf = removeAccents((item.pacienteCpf || '').toLowerCase());
 
-            return p.includes(term) || n.includes(term) || ec.includes(term) || en.includes(term) || cns.includes(term) || cpf.includes(term);
+            return pRaw.includes(term) || pFmt.includes(term) || pCode.includes(term) || n.includes(term) || ec.includes(term) || en.includes(term) || cns.includes(term) || cpf.includes(term);
         });
     }, [searchResults, localSearch, activeCategory]);
 
     const groupedProtocols = useMemo(() => {
-        const groups = {};
+        const groups = new Map();
         filteredResults.forEach(ex => {
-            if (!groups[ex.protocolo]) {
-                groups[ex.protocolo] = {
+            const groupKey = ex.attendance_id || ex.protocolo;
+            if (!groups.has(groupKey)) {
+                groups.set(groupKey, {
+                    attendance_id: ex.attendance_id || null,
+                    tenant_id: ex.tenant_id || null,
                     protocolo: ex.protocolo,
                     dataAtendimento: ex.dataAtendimento,
                     pacienteNome: ex.pacienteNome,
@@ -339,15 +403,13 @@ const LaboratorioConferencia = () => {
                     local_entrega: ex.local_entrega,
                     attendance_origin: ex.attendance_origin,
                     exams: []
-                };
+                });
             }
-            groups[ex.protocolo].exams.push(ex);
+            groups.get(groupKey).exams.push(ex);
         });
-        return Object.values(groups).sort((a, b) => {
-            const codeA = parseInt(a.pacienteCode, 10) || 0;
-            const codeB = parseInt(b.pacienteCode, 10) || 0;
-            return codeB - codeA;
-        });
+        return Array.from(groups.values()).sort((a, b) =>
+            compareConferenciaProtocolsDesc(a.protocolo, b.protocolo, a.attendance_id, b.attendance_id)
+        );
     }, [filteredResults]);
 
     // Lista paginada progressivamente (50 em 50)
@@ -360,23 +422,83 @@ const LaboratorioConferencia = () => {
         setDisplayedCount(PAGE_SIZE);
     }, [localSearch]);
 
-    // Rolagem progressiva da fila (infinite scroll)
+    const handleLoadMoreQueue = async () => {
+        if (loading || loadingMoreQueue || !queueHasMore) return;
+        const requestId = searchRequestIdRef.current;
+        const targetCategory = activeCategoryRef.current;
+
+        try {
+            setLoadingMoreQueue(true);
+            const baseFilters = activeQueueFiltersRef.current || {
+                ...searchFilters,
+                dataInicial: searchFilters.date,
+                categoria: targetCategory,
+                tenantId: currentTenantId
+            };
+
+            const nextData = await laboratorioConferenciaService.buscarExamesParaConferencia({
+                ...baseFilters,
+                categoria: targetCategory,
+                tenantId: baseFilters.tenantId || currentTenantId,
+                offset: queueNextOffset,
+                limit: PAGE_SIZE
+            });
+
+            if (requestId !== searchRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
+
+            const validNext = (nextData || []).filter(ex => matchesExamCategory(ex.exameCodigo, targetCategory));
+
+            setSearchResults(prev => {
+                const current = prev || [];
+                const seenIds = new Set(current.map(item => item.id));
+                const appended = validNext.filter(item => !seenIds.has(item.id));
+                const merged = [...current, ...appended];
+                merged.totalAttendancesReal = nextData?.hasMore
+                    ? null
+                    : new Set(merged.map(f => f.attendance_id || f.protocolo)).size;
+                return merged;
+            });
+
+            setQueueNextOffset(nextData?.nextOffset ?? (queueNextOffset + PAGE_SIZE));
+            setQueueHasMore(Boolean(nextData?.hasMore));
+            setDisplayedCount(prev => prev + PAGE_SIZE);
+        } catch (err) {
+            if (requestId !== searchRequestIdRef.current) return;
+            console.error('[LaboratorioConferencia] Erro ao carregar mais itens da fila:', err);
+        } finally {
+            if (requestId === searchRequestIdRef.current) {
+                setLoadingMoreQueue(false);
+            }
+        }
+    };
+
+    // Rolagem progressiva da fila (infinite scroll real)
     const handleQueueScroll = (e) => {
         const { scrollTop, scrollHeight, clientHeight } = e.currentTarget;
         queueScrollPosRef.current = scrollTop;
         if (scrollHeight - scrollTop - clientHeight < 280) {
             if (displayedCount < groupedProtocols.length) {
                 setDisplayedCount(prev => Math.min(prev + PAGE_SIZE, groupedProtocols.length));
+            } else if (queueHasMore && !loadingMoreQueue && !loading) {
+                handleLoadMoreQueue();
             }
         }
     };
 
     // Observer na sentinela para carregamento contínuo ao chegar ao fim da lista
     useEffect(() => {
-        if (!sentinelRef.current) return;
+        if (selectedProtocol || !sentinelRef.current) return;
+        if (loading || loadingMoreQueue) return;
+
         const observer = new IntersectionObserver((entries) => {
-            if (entries[0].isIntersecting) {
-                setDisplayedCount(prev => Math.min(prev + PAGE_SIZE, groupedProtocols.length));
+            if (entries[0]?.isIntersecting) {
+                if (displayedCount < groupedProtocols.length) {
+                    setDisplayedCount(prev => Math.min(prev + PAGE_SIZE, groupedProtocols.length));
+                } else if (queueHasMore) {
+                    handleLoadMoreQueue();
+                }
             }
         }, {
             root: queueListRef.current,
@@ -385,26 +507,27 @@ const LaboratorioConferencia = () => {
         });
         observer.observe(sentinelRef.current);
         return () => observer.disconnect();
-    }, [groupedProtocols.length, displayedCount]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [selectedProtocol, groupedProtocols.length, displayedCount, queueHasMore, queueNextOffset, loading, loadingMoreQueue]);
 
-    // Atualização do protocolo selecionado se os dados mudarem
+    // Sincronização não-destrutiva do atendimento aberto quando proveniente da fila
+    // (nunca descarta um atendimento aberto pelas setas ou busca direta fora da fila filtrada)
     useEffect(() => {
-        if (selectedProtocol) {
-            const found = groupedProtocols.find(g => g.protocolo === selectedProtocol.protocolo);
-            if (found) {
-                setSelectedProtocol(found);
-                if (selectedExam && !found.exams.find(e => e.id === selectedExam.id)) {
-                    if (found.exams.length > 0) {
-                        handleSelectExam(found.exams[0]);
-                    } else {
-                        setSelectedExam(null);
-                        setExamDetails([]);
-                    }
+        if (!selectedProtocol || selectedProtocol.openedDirectly || navigatingLockRef.current) return;
+        const found = groupedProtocols.find(g =>
+            (g.attendance_id && selectedProtocol.attendance_id)
+                ? g.attendance_id === selectedProtocol.attendance_id
+                : g.protocolo === selectedProtocol.protocolo
+        );
+        if (found) {
+            setSelectedProtocol(found);
+            if (selectedExam && !found.exams.find(e => e.id === selectedExam.id)) {
+                if (found.exams.length > 0) {
+                    handleSelectExam(found.exams[0]);
+                } else {
+                    setSelectedExam(null);
+                    setExamDetails([]);
                 }
-            } else {
-                setSelectedProtocol(null);
-                setSelectedExam(null);
-                setExamDetails([]);
             }
         }
     }, [groupedProtocols]);
@@ -419,16 +542,27 @@ const LaboratorioConferencia = () => {
 
         try {
             setLoading(true);
+            setLoadingMoreQueue(false);
             setDisplayedCount(PAGE_SIZE);
+            setQueueNextOffset(0);
+            setQueueHasMore(false);
             queueScrollPosRef.current = 0;
             if (queueListRef.current) {
                 queueListRef.current.scrollTop = 0;
             }
-            const data = await laboratorioConferenciaService.buscarExamesParaConferencia({
+
+            const queryFilters = {
                 ...searchFilters,
                 dataInicial: searchFilters.date,
                 categoria: targetCategory,
                 tenantId: currentTenantId
+            };
+            activeQueueFiltersRef.current = queryFilters;
+
+            const data = await laboratorioConferenciaService.buscarExamesParaConferencia({
+                ...queryFilters,
+                offset: 0,
+                limit: PAGE_SIZE
             });
             if (requestId !== searchRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
                 return;
@@ -436,6 +570,8 @@ const LaboratorioConferencia = () => {
             const validData = (data || []).filter(ex => matchesExamCategory(ex.exameCodigo, targetCategory));
             validData.totalAttendancesReal = data?.totalAttendancesReal;
             setSearchResults(validData);
+            setQueueNextOffset(data?.nextOffset ?? PAGE_SIZE);
+            setQueueHasMore(Boolean(data?.hasMore));
             setSelectedProtocol(null);
             setSelectedExam(null);
             setExamDetails([]);
@@ -459,7 +595,12 @@ const LaboratorioConferencia = () => {
         activeCategoryRef.current = targetCategory;
         setActiveCategory(targetCategory);
         detailRequestIdRef.current += 1;
+        navigatingLockRef.current = false;
+        setNavigatingDirection(null);
         setDisplayedCount(PAGE_SIZE);
+        setQueueNextOffset(0);
+        setQueueHasMore(false);
+        setLoadingMoreQueue(false);
         queueScrollPosRef.current = 0;
         if (queueListRef.current) {
             queueListRef.current.scrollTop = 0;
@@ -469,6 +610,9 @@ const LaboratorioConferencia = () => {
         setSelectedExam(null);
         setExamDetails([]);
         setEditingParam(null);
+        setIsEditingProtocol(false);
+        setIsEditingPatientCode(false);
+        setDisambiguationOptions(null);
         setShowReopenModal(false);
         setFeedbackMsg(null);
         handleSearch(targetCategory);
@@ -491,6 +635,7 @@ const LaboratorioConferencia = () => {
 
         try {
             setSelectedExam(exam);
+            setExamDetails([]);
             setLoadingDetails(true);
             setEditingParam(null);
             const detalhes = await laboratorioConferenciaService.carregarDetalhesResultado(exam.id);
@@ -514,6 +659,7 @@ const LaboratorioConferencia = () => {
     };
 
     const handleSelectExamWithCheck = (exam) => {
+        if (navigatingLockRef.current || loading) return;
         if (editingParam) {
             setPendingAction(() => () => handleSelectExam(exam));
             setShowUnsavedModal(true);
@@ -536,35 +682,133 @@ const LaboratorioConferencia = () => {
 
         const targetCategory = activeCategoryRef.current;
         const compatibleExams = (group?.exams || []).filter(ex => matchesExamCategory(ex.exameCodigo, targetCategory));
-        const safeGroup = { ...group, exams: compatibleExams };
+        const safeGroup = { ...group, openedDirectly: false, exams: compatibleExams };
 
+        setIsEditingProtocol(false);
+        setIsEditingPatientCode(false);
         setSelectedProtocol(safeGroup);
         if (safeGroup.exams.length > 0) {
-            handleSelectExam(safeGroup.exams[0]);
+            const firstPending = safeGroup.exams.find(ex => ex.status === 'DIGITADO');
+            handleSelectExam(firstPending || safeGroup.exams[0]);
         } else {
             setSelectedExam(null);
             setExamDetails([]);
         }
     };
 
-    const fetchAndOpenProtocol = async (protocol_number, categoryOverride = null) => {
+    const buildDirectConferenceGroups = (items) => {
+        const grouped = new Map();
+        (items || []).forEach(ex => {
+            const key = ex.attendance_id || ex.protocolo;
+            if (!grouped.has(key)) {
+                grouped.set(key, {
+                    attendance_id: ex.attendance_id || null,
+                    tenant_id: ex.tenant_id || null,
+                    protocolo: ex.protocolo,
+                    pacienteCode: ex.pacienteCode,
+                    pacienteNome: ex.pacienteNome,
+                    pacienteIdade: ex.pacienteIdade,
+                    pacienteSexo: ex.pacienteSexo,
+                    pacienteSexoRaw: ex.pacienteSexoRaw,
+                    pacienteDataNasc: ex.pacienteDataNasc,
+                    pacienteCns: ex.pacienteCns,
+                    pacienteCpf: ex.pacienteCpf,
+                    convenio: ex.convenio,
+                    medico: ex.medico,
+                    local_entrega: ex.local_entrega,
+                    attendance_origin: ex.attendance_origin,
+                    dataAtendimento: ex.dataAtendimento,
+                    openedDirectly: true,
+                    exams: []
+                });
+            }
+            grouped.get(key).exams.push(ex);
+        });
+
+        return Array.from(grouped.values()).sort((a, b) =>
+            compareConferenciaProtocolsDesc(a.protocolo, b.protocolo, a.attendance_id, b.attendance_id)
+        );
+    };
+
+    const activateConferenceGroup = (group) => {
+        if (!group) return;
+        setDisambiguationOptions(null);
+        setIsEditingProtocol(false);
+        setIsEditingPatientCode(false);
+        setSelectedProtocol({ ...group, openedDirectly: true });
+        if (group.exams && group.exams.length > 0) {
+            const firstPending = group.exams.find(ex => ex.status === 'DIGITADO');
+            handleSelectExam(firstPending || group.exams[0]);
+        } else {
+            setSelectedExam(null);
+            setExamDetails([]);
+        }
+    };
+
+    const openConferenceGroupWithCheck = (group) => {
+        if (!group) return;
+        const doOpen = () => {
+            if (group.exams && group.exams.length > 0) {
+                activateConferenceGroup(group);
+            } else if (group.attendance_id) {
+                fetchAndOpenAttendance({
+                    attendanceId: group.attendance_id,
+                    protocolNumber: group.protocolo || null,
+                    tenantId: group.tenant_id || selectedProtocol?.tenant_id || currentTenantId || null,
+                    categoryOverride: activeCategoryRef.current
+                });
+            } else {
+                activateConferenceGroup(group);
+            }
+        };
+        if (editingParam) {
+            setDisambiguationOptions(null);
+            setIsEditingProtocol(false);
+            setIsEditingPatientCode(false);
+            setPendingAction(() => doOpen);
+            setShowUnsavedModal(true);
+            return;
+        }
+        setDisambiguationOptions(null);
+        doOpen();
+    };
+
+    const fetchAndOpenAttendance = async ({ attendanceId, protocolNumber = null, tenantId = null, categoryOverride = null } = {}) => {
+        if (!attendanceId) return;
         const targetCategory =
             categoryOverride === LAB_EXAM_CATEGORIES.GERAIS || categoryOverride === LAB_EXAM_CATEGORIES.CITOLOGIA
                 ? categoryOverride
                 : activeCategoryRef.current;
+        const effectiveTenantId = tenantId || selectedProtocol?.tenant_id || currentTenantId || null;
+        const previousProtocolSnapshot = selectedProtocol && !selectedProtocol.isTransitioning ? selectedProtocol : null;
+        const previousExamSnapshot = selectedExam;
+        const previousDetailsSnapshot = examDetails;
         const navReqId = ++detailRequestIdRef.current;
 
         try {
             setLoading(true);
-            if (queueListRef.current) {
+            if (!selectedProtocol && queueListRef.current) {
                 queueScrollPosRef.current = queueListRef.current.scrollTop;
             }
 
+            // Substitui imediatamente o atendimento anterior por um estado de carregamento vinculado ao protocolo de destino
+            setSelectedProtocol({
+                attendance_id: attendanceId,
+                tenant_id: effectiveTenantId,
+                protocolo: protocolNumber || '',
+                isTransitioning: true,
+                openedDirectly: true,
+                exams: []
+            });
+            setSelectedExam(null);
+            setExamDetails([]);
+            setEditingParam(null);
+
             const data = await laboratorioConferenciaService.buscarExamesParaConferencia({
-                protocol: protocol_number,
+                attendanceId,
                 status: 'TODOS',
                 categoria: targetCategory,
-                tenantId: currentTenantId
+                tenantId: effectiveTenantId
             });
 
             if (navReqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
@@ -574,77 +818,222 @@ const LaboratorioConferencia = () => {
             const compatibleData = (data || []).filter(ex => matchesExamCategory(ex.exameCodigo, targetCategory));
 
             if (compatibleData.length === 0) {
+                if (previousProtocolSnapshot) {
+                    setSelectedProtocol(previousProtocolSnapshot);
+                    setSelectedExam(previousExamSnapshot);
+                    setExamDetails(previousDetailsSnapshot);
+                } else {
+                    setSelectedProtocol(null);
+                }
                 setFeedbackMsg({ type: 'info', text: 'Atendimento não encontrado ou sem exames para conferência nesta categoria.' });
                 setTimeout(() => setFeedbackMsg(null), 3000);
-                setLoading(false);
                 return;
             }
 
-            const grouped = {};
-            compatibleData.forEach(ex => {
-                if (!grouped[ex.protocolo]) {
-                    grouped[ex.protocolo] = {
-                        protocolo: ex.protocolo,
-                        pacienteCode: ex.pacienteCode,
-                        pacienteNome: ex.pacienteNome,
-                        pacienteIdade: ex.pacienteIdade,
-                        pacienteSexo: ex.pacienteSexo,
-                        pacienteSexoRaw: ex.pacienteSexoRaw,
-                        pacienteDataNasc: ex.pacienteDataNasc,
-                        pacienteCns: ex.pacienteCns,
-                        pacienteCpf: ex.pacienteCpf,
-                        convenio: ex.convenio,
-                        medico: ex.medico,
-                        local_entrega: ex.local_entrega,
-                        attendance_origin: ex.attendance_origin,
-                        dataAtendimento: ex.dataAtendimento,
-                        exams: []
-                    };
-                }
-                grouped[ex.protocolo].exams.push(ex);
-            });
-
-            const groupsArray = Object.values(grouped);
+            const groupsArray = buildDirectConferenceGroups(compatibleData);
             if (groupsArray.length > 0) {
-                const group = groupsArray[0];
-                setSelectedProtocol(group);
-                if (group.exams && group.exams.length > 0) {
-                    handleSelectExam(group.exams[0]);
-                } else {
-                    setSelectedExam(null);
-                    setExamDetails([]);
-                }
-            }
-            if (navReqId === detailRequestIdRef.current) {
+                // Finalizar a navegação ANTES de handleSelectExam incrementar detailRequestIdRef.
+                // O carregamento dos parâmetros passa a ser controlado por loadingDetails.
                 setLoading(false);
+                setNavigatingDirection(null);
+                navigatingLockRef.current = false;
+                activateConferenceGroup(groupsArray[0]);
             }
         } catch (err) {
             if (navReqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
                 return;
             }
-            console.error('Erro fetchAndOpenProtocol:', err);
-            setFeedbackMsg({ type: 'error', text: 'Erro ao buscar o protocolo.' });
+            console.error('Erro fetchAndOpenAttendance:', err);
+            if (previousProtocolSnapshot) {
+                setSelectedProtocol(previousProtocolSnapshot);
+                setSelectedExam(previousExamSnapshot);
+                setExamDetails(previousDetailsSnapshot);
+            } else {
+                setSelectedProtocol(null);
+            }
+            setFeedbackMsg({ type: 'error', text: 'Erro ao abrir o atendimento.' });
+            setTimeout(() => setFeedbackMsg(null), 3000);
+        } finally {
+            if (navReqId === detailRequestIdRef.current) {
+                setLoading(false);
+                setNavigatingDirection(null);
+                navigatingLockRef.current = false;
+            }
+        }
+    };
+
+    const handleDirectProtocolSubmit = async () => {
+        if (navigatingLockRef.current || loading) return;
+        if (!directProtocolValue || !directProtocolValue.trim()) {
+            setIsEditingProtocol(false);
+            return;
+        }
+
+        const rawTerm = directProtocolValue.trim();
+        const parsed = parseOperationalReference(rawTerm);
+        if (parsed.kind === 'EMPTY') {
+            setIsEditingProtocol(false);
+            return;
+        }
+        if (parsed.kind === 'OTHER') {
+            setFeedbackMsg({
+                type: 'error',
+                text: 'Formato de protocolo inválido. Informe 2026-5513, LAB-2026-5513 ou 5513.'
+            });
+            setTimeout(() => setFeedbackMsg(null), 4000);
+            if (directProtocolRef.current) {
+                directProtocolRef.current.focus();
+                directProtocolRef.current.select();
+            }
+            return;
+        }
+
+        const targetCategory = activeCategoryRef.current;
+        const effectiveTenantId = selectedProtocol?.tenant_id || currentTenantId || null;
+        const reqId = ++detailRequestIdRef.current;
+
+        try {
+            setLoading(true);
+            const data = await laboratorioConferenciaService.buscarExamesParaConferencia({
+                protocol: rawTerm,
+                status: 'TODOS',
+                categoria: targetCategory,
+                tenantId: effectiveTenantId,
+                offset: 0,
+                limit: 25
+            });
+
+            if (reqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
+
+            const compatibleData = (data || []).filter(ex => matchesExamCategory(ex.exameCodigo, targetCategory));
+            const groupsArray = buildDirectConferenceGroups(compatibleData);
+
+            if (groupsArray.length === 1) {
+                setLoading(false);
+                const singleGroup = groupsArray[0];
+                setIsEditingProtocol(false);
+                openConferenceGroupWithCheck(singleGroup);
+            } else if (groupsArray.length > 1) {
+                setIsEditingProtocol(false);
+                setLoading(false);
+                setDisambiguationOptions({
+                    title: 'Selecione o protocolo para conferência',
+                    subtitle: `Foram encontrados ${groupsArray.length} atendimentos correspondentes a "${rawTerm}" nesta categoria:`,
+                    groups: groupsArray
+                });
+            } else {
+                const categoryLabel = targetCategory === LAB_EXAM_CATEGORIES.CITOLOGIA ? 'Citologia' : 'Exames gerais';
+                setFeedbackMsg({
+                    type: 'error',
+                    text: `Protocolo não encontrado ou sem exames de ${categoryLabel} para conferência.`
+                });
+                setTimeout(() => setFeedbackMsg(null), 3500);
+                setLoading(false);
+                if (directProtocolRef.current) {
+                    directProtocolRef.current.focus();
+                    directProtocolRef.current.select();
+                }
+            }
+        } catch (err) {
+            if (reqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
+            console.error('Erro na busca direta por protocolo na conferência:', err);
+            setFeedbackMsg({ type: 'error', text: 'Erro ao buscar protocolo.' });
+            setTimeout(() => setFeedbackMsg(null), 3000);
+            setLoading(false);
+        }
+    };
+
+    const handleDirectPatientCodeSubmit = async () => {
+        if (navigatingLockRef.current || loading) return;
+        if (!directPatientCodeValue || !directPatientCodeValue.trim()) {
+            setIsEditingPatientCode(false);
+            return;
+        }
+
+        const code = directPatientCodeValue.trim();
+        const targetCategory = activeCategoryRef.current;
+        const effectiveTenantId = selectedProtocol?.tenant_id || currentTenantId || null;
+        const reqId = ++detailRequestIdRef.current;
+
+        try {
+            setLoading(true);
+            const data = await laboratorioConferenciaService.buscarExamesParaConferencia({
+                patientCode: code,
+                status: 'TODOS',
+                categoria: targetCategory,
+                tenantId: effectiveTenantId,
+                offset: 0,
+                limit: 25
+            });
+
+            if (reqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
+
+            const compatibleData = (data || []).filter(ex => matchesExamCategory(ex.exameCodigo, targetCategory));
+            const groupsArray = buildDirectConferenceGroups(compatibleData);
+
+            if (groupsArray.length === 1) {
+                setLoading(false);
+                const singleGroup = groupsArray[0];
+                setIsEditingPatientCode(false);
+                openConferenceGroupWithCheck(singleGroup);
+            } else if (groupsArray.length > 1) {
+                setIsEditingPatientCode(false);
+                setLoading(false);
+                setDisambiguationOptions({
+                    title: 'Selecione o atendimento do paciente',
+                    subtitle: `O código de paciente "${code}" possui ${groupsArray.length} atendimentos para conferência nesta categoria:`,
+                    groups: groupsArray
+                });
+            } else {
+                const categoryLabel = targetCategory === LAB_EXAM_CATEGORIES.CITOLOGIA ? 'Citologia' : 'Exames gerais';
+                setFeedbackMsg({
+                    type: 'error',
+                    text: `Paciente não encontrado ou sem exames de ${categoryLabel} para conferência.`
+                });
+                setTimeout(() => setFeedbackMsg(null), 3500);
+                setLoading(false);
+                if (directPatientCodeRef.current) {
+                    directPatientCodeRef.current.focus();
+                    directPatientCodeRef.current.select();
+                }
+            }
+        } catch (err) {
+            if (reqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
+                return;
+            }
+            console.error('Erro na busca direta por código do paciente na conferência:', err);
+            setFeedbackMsg({ type: 'error', text: 'Erro ao buscar paciente.' });
             setTimeout(() => setFeedbackMsg(null), 3000);
             setLoading(false);
         }
     };
 
     const handleNavigateProtocol = async (direction) => {
-        if (!selectedProtocol || loading || saving || returning || reopeningResult) return;
+        const currentAttendanceId = selectedProtocol?.attendance_id;
+        if (!selectedProtocol || !currentAttendanceId || navigatingLockRef.current || loading || loadingDetails || saving || returning || reopeningResult) return;
+
+        navigatingLockRef.current = true;
+        setNavigatingDirection(direction);
+
         const targetCategory = activeCategoryRef.current;
+        const effectiveTenantId = selectedProtocol?.tenant_id || currentTenantId || null;
         const navReqId = ++detailRequestIdRef.current;
 
         try {
-            setLoading(true);
-            const currentPatientCode = selectedProtocol.pacienteCode;
-            // Navegação sequencial independente do filtro de status e restrita à categoria ativa
+            // Navegação sequencial por protocolo independente do filtro visual de status e restrita à categoria ativa
             const vizinho = await laboratorioConferenciaService.getVizinhoConferencia(
-                currentPatientCode,
+                currentAttendanceId,
                 direction,
                 'TODOS',
                 {
                     categoria: targetCategory,
-                    tenantId: currentTenantId
+                    tenantId: effectiveTenantId
                 }
             );
 
@@ -652,31 +1041,53 @@ const LaboratorioConferencia = () => {
                 return;
             }
 
-            if (!vizinho) {
-                setFeedbackMsg({ type: 'info', text: direction === 'prev' ? 'Não há paciente anterior na sequência desta categoria.' : 'Fim da sequência de pacientes desta categoria.' });
+            if (!vizinho || !vizinho.attendance_id) {
+                setFeedbackMsg({
+                    type: 'info',
+                    text: direction === 'prev'
+                        ? 'Não há protocolo anterior na sequência desta categoria.'
+                        : 'Fim da sequência de protocolos desta categoria.'
+                });
                 setTimeout(() => setFeedbackMsg(null), 3000);
-                setLoading(false);
+                setNavigatingDirection(null);
+                navigatingLockRef.current = false;
                 return;
             }
 
             if (editingParam) {
-                setPendingAction(() => () => fetchAndOpenProtocol(vizinho.protocol_number, targetCategory));
+                setPendingAction(() => () =>
+                    fetchAndOpenAttendance({
+                        attendanceId: vizinho.attendance_id,
+                        protocolNumber: vizinho.protocol_number,
+                        tenantId: effectiveTenantId,
+                        categoryOverride: targetCategory
+                    })
+                );
                 setShowUnsavedModal(true);
-                setLoading(false);
+                setNavigatingDirection(null);
+                navigatingLockRef.current = false;
                 return;
             }
 
-            await fetchAndOpenProtocol(vizinho.protocol_number, targetCategory);
+            await fetchAndOpenAttendance({
+                attendanceId: vizinho.attendance_id,
+                protocolNumber: vizinho.protocol_number,
+                tenantId: effectiveTenantId,
+                categoryOverride: targetCategory
+            });
         } catch (error) {
             if (navReqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
                 return;
             }
-            console.error('Erro ao navegar:', error);
+            console.error('Erro ao navegar por protocolo:', error);
             setFeedbackMsg({ type: 'error', text: 'Erro ao navegar. Tente novamente.' });
             setTimeout(() => setFeedbackMsg(null), 3000);
+            setNavigatingDirection(null);
+            navigatingLockRef.current = false;
             setLoading(false);
         }
     };
+    handleNavigateProtocolRef.current = handleNavigateProtocol;
 
     const handleBackToQueue = () => {
         if (editingParam) {
@@ -685,6 +1096,13 @@ const LaboratorioConferencia = () => {
             return;
         }
 
+        detailRequestIdRef.current += 1;
+        navigatingLockRef.current = false;
+        setNavigatingDirection(null);
+        setLoading(false);
+        setIsEditingProtocol(false);
+        setIsEditingPatientCode(false);
+        setDisambiguationOptions(null);
         setSelectedProtocol(null);
         setSelectedExam(null);
         setExamDetails([]);
@@ -791,7 +1209,7 @@ const LaboratorioConferencia = () => {
 
     const handleConfirmarConferencia = async () => {
         if (!canWriteLaboratorio(role)) return;
-        if (!selectedExam || saving || returning || reopeningResult) return;
+        if (!selectedExam || navigatingLockRef.current || loading || loadingDetails || saving || returning || reopeningResult) return;
         const confirmCategory = activeCategoryRef.current;
         if (!matchesExamCategory(selectedExam.exameCodigo, confirmCategory)) return;
         
@@ -805,21 +1223,52 @@ const LaboratorioConferencia = () => {
 
         try {
             setSaving(true);
-            await laboratorioConferenciaService.confirmarConferencia(confirmedId);
+            const confirmedRow = await laboratorioConferenciaService.confirmarConferencia(confirmedId);
             if (activeCategoryRef.current !== confirmCategory) return;
             setFeedbackMsg({ type: 'success', text: 'Exame conferido com sucesso.' });
 
-            const updatedSearchResults = searchResults.filter(ex => ex.id !== confirmedId);
+            const updatedSearchResults = searchFilters.status === 'DIGITADO'
+                ? searchResults.filter(ex => ex.id !== confirmedId)
+                : searchResults.map(ex =>
+                    ex.id === confirmedId
+                        ? {
+                            ...ex,
+                            status: 'LIBERADO',
+                            checked_by: confirmedRow?.checked_by || authUser?.id || ex.checked_by,
+                            released_by: confirmedRow?.released_by || authUser?.id || ex.released_by,
+                            responsible_name: confirmedRow?.responsible_name || ex.responsible_name
+                        }
+                        : ex
+                );
+            updatedSearchResults.totalAttendancesReal = searchFilters.status === 'DIGITADO'
+                ? new Set(updatedSearchResults.map(f => f.attendance_id || f.protocolo)).size
+                : searchResults.totalAttendancesReal;
             setSearchResults(updatedSearchResults);
 
-            const remainingExamsInProtocol = updatedSearchResults.filter(
+            const currentProtocolExams = selectedProtocol?.exams || [];
+            const remainingExamsInProtocol = currentProtocolExams.filter(
                 ex =>
-                    ex.protocolo === selectedProtocol?.protocolo &&
+                    ex.id !== confirmedId &&
                     ex.status === 'DIGITADO' &&
                     matchesExamCategory(ex.exameCodigo, confirmCategory)
             );
 
             if (remainingExamsInProtocol.length > 0) {
+                const nextProtocolExams = (searchFilters.status === 'DIGITADO' && !selectedProtocol?.openedDirectly)
+                    ? currentProtocolExams.filter(ex => ex.id !== confirmedId)
+                    : currentProtocolExams.map(ex =>
+                        ex.id === confirmedId
+                            ? {
+                                ...ex,
+                                status: 'LIBERADO',
+                                checked_by: confirmedRow?.checked_by || authUser?.id || ex.checked_by,
+                                released_by: confirmedRow?.released_by || authUser?.id || ex.released_by,
+                                responsible_name: confirmedRow?.responsible_name || ex.responsible_name
+                            }
+                            : ex
+                    );
+
+                setSelectedProtocol(prev => (prev ? { ...prev, exams: nextProtocolExams } : prev));
                 const nextExam = remainingExamsInProtocol[0];
                 handleSelectExam(nextExam);
             } else {
@@ -914,16 +1363,13 @@ const LaboratorioConferencia = () => {
                             </div>
 
                             <div className="lab-filter-group">
-                                <label>CÓD. PACIENTE</label>
+                                <label>Protocolo</label>
                                 <input 
                                     type="text" 
                                     className="lab-input"
-                                    placeholder="Ex.: 115003"
-                                    value={searchFilters.patientCode}
-                                    onChange={(e) => {
-                                        const onlyNums = e.target.value.replace(/\D/g, '');
-                                        setSearchFilters({...searchFilters, patientCode: onlyNums});
-                                    }}
+                                    placeholder="Ex.: 2026-5513"
+                                    value={searchFilters.protocol}
+                                    onChange={(e) => setSearchFilters({...searchFilters, protocol: e.target.value})}
                                     onKeyDown={handleFilterKeyDown}
                                 />
                             </div>
@@ -936,6 +1382,21 @@ const LaboratorioConferencia = () => {
                                     placeholder="Nome do paciente..."
                                     value={searchFilters.patient}
                                     onChange={(e) => setSearchFilters({...searchFilters, patient: e.target.value})}
+                                    onKeyDown={handleFilterKeyDown}
+                                />
+                            </div>
+
+                            <div className="lab-filter-group">
+                                <label>Cód. Paciente</label>
+                                <input 
+                                    type="text" 
+                                    className="lab-input"
+                                    placeholder="Cód. legado"
+                                    value={searchFilters.patientCode}
+                                    onChange={(e) => {
+                                        const onlyNums = e.target.value.replace(/\D/g, '');
+                                        setSearchFilters({...searchFilters, patientCode: onlyNums});
+                                    }}
                                     onKeyDown={handleFilterKeyDown}
                                 />
                             </div>
@@ -992,16 +1453,29 @@ const LaboratorioConferencia = () => {
                                      'Todos os Atendimentos'}
                                 </h3>
                                 {(() => {
-                                    const totalAttendancesDisplay = localSearch.trim()
-                                        ? groupedProtocols.length
-                                        : (searchResults.totalAttendancesReal ?? groupedProtocols.length);
+                                    const hasLocalFilter = Boolean(localSearch.trim());
+                                    const knownTotal = !hasLocalFilter && !queueHasMore
+                                        ? (searchResults.totalAttendancesReal ?? groupedProtocols.length)
+                                        : groupedProtocols.length;
+                                    const examsLabel = filteredResults.length === 1
+                                        ? (searchFilters.status === 'DIGITADO' ? 'exame pendente' : searchFilters.status === 'LIBERADO' ? 'exame liberado' : 'exame')
+                                        : (searchFilters.status === 'DIGITADO' ? 'exames pendentes' : searchFilters.status === 'LIBERADO' ? 'exames liberados' : 'exames');
+
                                     return (
                                         <span className="lab-conf-queue-count-badge">
-                                            {totalAttendancesDisplay} {totalAttendancesDisplay === 1 ? 'atendimento' : 'atendimentos'} • {filteredResults.length} {filteredResults.length === 1 ? (searchFilters.status === 'DIGITADO' ? 'exame pendente' : searchFilters.status === 'LIBERADO' ? 'exame liberado' : 'exame') : (searchFilters.status === 'DIGITADO' ? 'exames pendentes' : searchFilters.status === 'LIBERADO' ? 'exames liberados' : 'exames')}
-                                            {groupedProtocols.length > 0 && (
-                                                <span className="lab-conf-queue-loaded-tag">
-                                                    ({displayedProtocols.length} carregados)
-                                                </span>
+                                            {queueHasMore && !hasLocalFilter ? (
+                                                <>
+                                                    {displayedProtocols.length} {displayedProtocols.length === 1 ? 'atendimento carregado' : 'atendimentos carregados'} • {filteredResults.length} {examsLabel}
+                                                </>
+                                            ) : (
+                                                <>
+                                                    {knownTotal} {knownTotal === 1 ? 'atendimento' : 'atendimentos'} • {filteredResults.length} {examsLabel}
+                                                    {groupedProtocols.length > displayedProtocols.length && (
+                                                        <span className="lab-conf-queue-loaded-tag">
+                                                            ({displayedProtocols.length} visíveis)
+                                                        </span>
+                                                    )}
+                                                </>
                                             )}
                                         </span>
                                     );
@@ -1043,10 +1517,10 @@ const LaboratorioConferencia = () => {
                                         const liberadosCount = group.exams.filter(e => e.status === 'LIBERADO').length;
                                         const pendentesCount = totalExames - liberadosCount;
                                         const isAllLiberados = pendentesCount === 0 && liberadosCount > 0;
-                                        const displayProtocolo = group.protocolo ? String(group.protocolo).replace(/^LAB-/i, '') : '';
+                                        const displayProtocolo = formatProtocolDisplay(group.protocolo);
                                         return (
                                             <div 
-                                                key={group.protocolo} 
+                                                key={group.attendance_id || group.protocolo} 
                                                 className="lab-card lab-conf-attendance-card"
                                                 onClick={() => handleOpenConference(group)}
                                             >
@@ -1060,11 +1534,11 @@ const LaboratorioConferencia = () => {
                                                     </strong>
 
                                                     <div className="lab-conf-card-right-group">
-                                                        <span className="lab-conf-card-badge">
-                                                            Cód. Paciente: {group.pacienteCode || 'N/I'}
-                                                        </span>
-                                                        <span className="lab-conf-card-badge">
+                                                        <span className="lab-conf-card-badge primary-protocol">
                                                             Protocolo: {displayProtocolo}
+                                                        </span>
+                                                        <span className="lab-conf-card-badge secondary-code">
+                                                            Cód. Paciente: {group.pacienteCode || 'N/I'}
                                                         </span>
                                                         <span className="lab-conf-card-badge">
                                                             Data: {group.dataAtendimento}
@@ -1130,10 +1604,14 @@ const LaboratorioConferencia = () => {
                                         );
                                     })}
 
-                                    {displayedCount < groupedProtocols.length ? (
+                                    {(displayedCount < groupedProtocols.length || queueHasMore) ? (
                                         <div ref={sentinelRef} className="lab-conf-load-more-indicator">
                                             <Loader2 size={16} className="spin text-primary" />
-                                            <span>Carregando mais atendimentos ({displayedProtocols.length} de {groupedProtocols.length})...</span>
+                                            <span>
+                                                {loadingMoreQueue
+                                                    ? `Carregando mais atendimentos (${displayedProtocols.length} carregados)...`
+                                                    : `Role para carregar mais atendimentos (${displayedProtocols.length} exibidos)...`}
+                                            </span>
                                         </div>
                                     ) : (
                                         groupedProtocols.length > PAGE_SIZE && (
@@ -1164,11 +1642,59 @@ const LaboratorioConferencia = () => {
                                     <ArrowLeft size={14} />
                                     Voltar para fila
                                 </button>
-                                <span className="lab-conf-patient-code-tag">
-                                    CÓD. {selectedProtocol.pacienteCode || 'N/I'}
-                                </span>
-                                <span className="lab-conf-patient-fullname" title={selectedProtocol.pacienteNome}>
-                                    {selectedProtocol.pacienteNome}
+                                {isEditingProtocol ? (
+                                    <input
+                                        ref={directProtocolRef}
+                                        type="text"
+                                        placeholder="Ex.: 2026-5513"
+                                        value={directProtocolValue}
+                                        onChange={(e) => setDirectProtocolValue(e.target.value)}
+                                        onKeyDown={(e) => {
+                                            if (e.key === 'Enter') {
+                                                e.preventDefault();
+                                                handleDirectProtocolSubmit();
+                                            } else if (e.key === 'Escape') {
+                                                e.preventDefault();
+                                                setIsEditingProtocol(false);
+                                            }
+                                        }}
+                                        onBlur={() => setIsEditingProtocol(false)}
+                                        style={{
+                                            width: '125px',
+                                            height: '28px',
+                                            padding: '0 0.45rem',
+                                            fontSize: '0.78rem',
+                                            fontWeight: 700,
+                                            color: '#1d4ed8',
+                                            background: '#ffffff',
+                                            border: '1px solid #3b82f6',
+                                            borderRadius: '4px',
+                                            outline: 'none'
+                                        }}
+                                    />
+                                ) : (
+                                    <span
+                                        className="lab-conf-patient-code-tag"
+                                        style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '0.28rem' }}
+                                        onClick={() => {
+                                            setDirectProtocolValue(formatProtocolDisplay(selectedProtocol.protocolo, ''));
+                                            setIsEditingPatientCode(false);
+                                            setIsEditingProtocol(true);
+                                            setTimeout(() => {
+                                                if (directProtocolRef.current) {
+                                                    directProtocolRef.current.focus();
+                                                    directProtocolRef.current.select();
+                                                }
+                                            }, 10);
+                                        }}
+                                        title="Clique para buscar ou ir diretamente a outro protocolo (ex.: 2026-5513 ou 5513)"
+                                    >
+                                        PROTOCOLO {formatProtocolDisplay(selectedProtocol.protocolo)}
+                                        <Edit2 size={11} style={{ opacity: 0.75 }} />
+                                    </span>
+                                )}
+                                <span className="lab-conf-patient-fullname" title={selectedProtocol.isTransitioning ? 'Carregando atendimento...' : selectedProtocol.pacienteNome}>
+                                    {selectedProtocol.isTransitioning ? 'Carregando atendimento...' : selectedProtocol.pacienteNome}
                                 </span>
                             </div>
 
@@ -1178,23 +1704,29 @@ const LaboratorioConferencia = () => {
                                         {feedbackMsg.text}
                                     </div>
                                 )}
-                                {canWriteLaboratorio(role) && selectedExam?.status !== 'LIBERADO' && (
+                                {selectedProtocol.isTransitioning && (
+                                    <span style={{ fontSize: '0.76rem', color: '#2563eb', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                                        <Loader2 size={13} className="spin" />
+                                        Carregando protocolo...
+                                    </span>
+                                )}
+                                {!selectedProtocol.isTransitioning && canWriteLaboratorio(role) && selectedExam?.status !== 'LIBERADO' && (
                                     <button 
                                         className="lab-conf-btn-confirm" 
                                         onClick={handleConfirmarConferencia} 
-                                        disabled={saving || returning || !selectedExam}
+                                        disabled={saving || returning || !selectedExam || Boolean(navigatingDirection)}
                                         title="Confirmar conferência deste exame (Ctrl + Enter)"
                                     >
                                         {saving ? <Loader2 size={14} className="spin" /> : <CheckCircle2 size={14} />}
                                         {saving ? 'Confirmando...' : 'Confirmar'}
                                     </button>
                                 )}
-                                {selectedExam?.status === 'LIBERADO' && canSeeReopenButton && (
+                                {!selectedProtocol.isTransitioning && selectedExam?.status === 'LIBERADO' && canSeeReopenButton && (
                                     <button
                                         type="button"
                                         className="lab-conf-btn-reopen"
                                         onClick={handleOpenReopenModal}
-                                        disabled={reopeningResult || saving || returning || !isOwnerOfReleasedResult}
+                                        disabled={reopeningResult || saving || returning || Boolean(navigatingDirection) || !isOwnerOfReleasedResult}
                                         title={!isOwnerOfReleasedResult ? "Somente o biomédico que conferiu este resultado pode corrigi-lo." : "Reabrir este exame para correção e nova conferência"}
                                         style={!isOwnerOfReleasedResult ? { opacity: 0.6, cursor: 'not-allowed' } : {}}
                                     >
@@ -1204,36 +1736,102 @@ const LaboratorioConferencia = () => {
                                 )}
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
                                     <button 
+                                        type="button"
                                         className="lab-btn" 
-                                        style={{ padding: '0.4rem', border: '1px solid #e2e8f0', background: '#fff', borderRadius: '6px', color: '#334155', cursor: 'pointer' }}
-                                        onClick={() => handleNavigateProtocol('next')}
-                                        disabled={loading || saving || returning}
-                                        title="Paciente anterior"
+                                        style={{
+                                            padding: '0.4rem',
+                                            border: navigatingDirection === 'prev' ? '1px solid #93c5fd' : '1px solid #e2e8f0',
+                                            background: navigatingDirection === 'prev' ? '#eff6ff' : '#fff',
+                                            borderRadius: '6px',
+                                            color: navigatingDirection === 'prev' ? '#2563eb' : '#334155',
+                                            cursor: (loading || loadingDetails || saving || returning || Boolean(navigatingDirection) || !selectedProtocol?.attendance_id) ? 'not-allowed' : 'pointer'
+                                        }}
+                                        onClick={() => handleNavigateProtocol('prev')}
+                                        disabled={loading || loadingDetails || saving || returning || Boolean(navigatingDirection) || !selectedProtocol?.attendance_id}
+                                        title="Protocolo anterior"
                                     >
-                                        <ChevronLeft size={16} />
+                                        {navigatingDirection === 'prev' ? <Loader2 size={16} className="spin" /> : <ChevronLeft size={16} />}
                                     </button>
                                     <button 
+                                        type="button"
                                         className="lab-btn" 
-                                        style={{ padding: '0.4rem', border: '1px solid #e2e8f0', background: '#fff', borderRadius: '6px', color: '#334155', cursor: 'pointer' }}
-                                        onClick={() => handleNavigateProtocol('prev')}
-                                        disabled={loading || saving || returning}
-                                        title="Próximo paciente"
+                                        style={{
+                                            padding: '0.4rem',
+                                            border: navigatingDirection === 'next' ? '1px solid #93c5fd' : '1px solid #e2e8f0',
+                                            background: navigatingDirection === 'next' ? '#eff6ff' : '#fff',
+                                            borderRadius: '6px',
+                                            color: navigatingDirection === 'next' ? '#2563eb' : '#334155',
+                                            cursor: (loading || loadingDetails || saving || returning || Boolean(navigatingDirection) || !selectedProtocol?.attendance_id) ? 'not-allowed' : 'pointer'
+                                        }}
+                                        onClick={() => handleNavigateProtocol('next')}
+                                        disabled={loading || loadingDetails || saving || returning || Boolean(navigatingDirection) || !selectedProtocol?.attendance_id}
+                                        title="Próximo protocolo"
                                     >
-                                        <ChevronRight size={16} />
+                                        {navigatingDirection === 'next' ? <Loader2 size={16} className="spin" /> : <ChevronRight size={16} />}
                                     </button>
                                 </div>
                             </div>
                         </div>
 
-                        {/* Linha 2 de Metadados Clínicos */}
+                        {/* Linha 2 de Metadados Clínicos (Ocultada durante transição para nunca misturar metadados do paciente anterior) */}
+                        {!selectedProtocol.isTransitioning && (
                         <div className="lab-conf-patient-row-meta">
+                            <span className="lab-conf-meta-item">
+                                <strong>Cód. Paciente:</strong>{' '}
+                                {isEditingPatientCode ? (
+                                    <input
+                                        ref={directPatientCodeRef}
+                                        type="text"
+                                        placeholder="Cód. legado"
+                                        value={directPatientCodeValue}
+                                        onChange={(e) => setDirectPatientCodeValue(e.target.value)}
+                                        onKeyDown={(e) => {
+                                            if (e.key === 'Enter') {
+                                                e.preventDefault();
+                                                handleDirectPatientCodeSubmit();
+                                            } else if (e.key === 'Escape') {
+                                                e.preventDefault();
+                                                setIsEditingPatientCode(false);
+                                            }
+                                        }}
+                                        onBlur={() => setIsEditingPatientCode(false)}
+                                        style={{
+                                            width: '72px',
+                                            padding: '0.05rem 0.3rem',
+                                            fontSize: '0.74rem',
+                                            border: '1px solid #cbd5e1',
+                                            borderRadius: '4px',
+                                            outline: 'none'
+                                        }}
+                                    />
+                                ) : (
+                                    <span
+                                        style={{ cursor: 'pointer', padding: '0 0.2rem', borderRadius: '3px' }}
+                                        onClick={() => {
+                                            setDirectPatientCodeValue(selectedProtocol.pacienteCode || '');
+                                            setIsEditingProtocol(false);
+                                            setIsEditingPatientCode(true);
+                                            setTimeout(() => {
+                                                if (directPatientCodeRef.current) {
+                                                    directPatientCodeRef.current.focus();
+                                                    directPatientCodeRef.current.select();
+                                                }
+                                            }, 10);
+                                        }}
+                                        title="Busca alternativa pelo código legado do paciente"
+                                    >
+                                        {selectedProtocol.pacienteCode || 'N/I'}
+                                    </span>
+                                )}
+                            </span>
+                            <span className="lab-conf-meta-dot">•</span>
+                            <span className="lab-conf-meta-item"><strong>Data:</strong> {selectedProtocol.dataAtendimento || 'N/I'}</span>
+                            <span className="lab-conf-meta-dot">•</span>
                             <span className="lab-conf-meta-item">{selectedProtocol.pacienteIdade || 'Idade N/I'}</span>
                             <span className="lab-conf-meta-dot">•</span>
                             <span className="lab-conf-meta-item">{selectedProtocol.pacienteSexo || 'Sexo N/I'}</span>
                             <span className="lab-conf-meta-dot">•</span>
                             <span className="lab-conf-meta-item"><strong>Origem:</strong> {formatAttendanceOrigin(selectedProtocol.attendance_origin)}</span>
-                            <span className="lab-conf-meta-dot">•</span>
-                            <span className="lab-conf-meta-item"><strong>Protocolo:</strong> {selectedProtocol.protocolo}</span>
                             <span className="lab-conf-meta-dot">•</span>
                             <span className="lab-conf-meta-item"><strong>Médico:</strong> {selectedProtocol.medico || 'Não informado'}</span>
                             {selectedExam?.status === 'LIBERADO' && selectedExam?.responsible_name && (
@@ -1255,9 +1853,11 @@ const LaboratorioConferencia = () => {
                                 </>
                             )}
                         </div>
+                        )}
                     </div>
 
                     {/* Faixa de Abas dos Exames (Largura Completa) */}
+                    {!selectedProtocol.isTransitioning && (
                     <div className="lab-conf-tabs-strip">
                         {tabScrollState.hasOverflow && tabScrollState.canScrollLeft && (
                             <button 
@@ -1297,9 +1897,10 @@ const LaboratorioConferencia = () => {
                             </button>
                         )}
                     </div>
+                    )}
 
                     {/* Sub-cabeçalho do Exame */}
-                    {selectedExam && (
+                    {!selectedProtocol.isTransitioning && selectedExam && (
                         <div className="lab-conf-exam-subbar">
                             <div className="lab-conf-exam-title-box">
                                 <span className="lab-conf-exam-name">
@@ -1317,7 +1918,20 @@ const LaboratorioConferencia = () => {
 
                     {/* Área do Corpo / Revisão (Largura Completa) */}
                     <div className="lab-conf-body">
-                        {loadingDetails ? (
+                        {selectedProtocol.isTransitioning ? (
+                            <div className="lab-conf-empty">
+                                <Loader2 size={26} className="spin text-primary" />
+                                <p>
+                                    Carregando exames do protocolo{' '}
+                                    <strong>{formatProtocolDisplay(selectedProtocol.protocolo)}</strong>...
+                                </p>
+                            </div>
+                        ) : navigatingDirection ? (
+                            <div className="lab-conf-empty">
+                                <Loader2 size={24} className="spin text-primary" />
+                                <p>Localizando atendimento...</p>
+                            </div>
+                        ) : loadingDetails ? (
                             <div className="lab-conf-empty">
                                 <Loader2 size={24} className="spin text-primary" />
                                 <p>Carregando parâmetros do exame...</p>
@@ -1372,6 +1986,101 @@ const LaboratorioConferencia = () => {
                                 canWrite={canWriteLaboratorio(role) && selectedExam?.status !== 'LIBERADO'}
                             />
                         )}
+                    </div>
+                </div>
+            )}
+
+            {/* Modal de seleção para buscas com múltiplos atendimentos correspondentes */}
+            {disambiguationOptions && (
+                <div className="unsaved-result-modal-overlay" role="dialog" aria-modal="true">
+                    <div className="unsaved-result-modal" style={{ maxWidth: '620px', width: '92%' }}>
+                        <div className="unsaved-result-modal-header" style={{ justifyContent: 'space-between', alignItems: 'flex-start', paddingBottom: '10px' }}>
+                            <div>
+                                <h2 className="unsaved-result-modal-title" style={{ fontSize: '1.05rem' }}>
+                                    {disambiguationOptions.title}
+                                </h2>
+                                <p className="unsaved-result-modal-subtitle" style={{ fontSize: '0.82rem', marginTop: '0.25rem' }}>
+                                    {disambiguationOptions.subtitle}
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setDisambiguationOptions(null)}
+                                style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: '#64748b', padding: '4px' }}
+                                title="Fechar"
+                            >
+                                <X size={18} />
+                            </button>
+                        </div>
+
+                        <div className="unsaved-result-modal-body" style={{ maxHeight: '340px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '0.55rem', padding: '0.25rem 0' }}>
+                            {(disambiguationOptions.groups || []).map((grp) => {
+                                const totalEx = grp.exams?.length || 0;
+                                const pendEx = (grp.exams || []).filter(e => e.status === 'DIGITADO').length;
+                                return (
+                                    <div
+                                        key={grp.attendance_id || grp.protocolo}
+                                        onClick={() => openConferenceGroupWithCheck(grp)}
+                                        style={{
+                                            display: 'flex',
+                                            justifyContent: 'space-between',
+                                            alignItems: 'center',
+                                            gap: '0.75rem',
+                                            padding: '0.7rem 0.9rem',
+                                            border: '1px solid #e2e8f0',
+                                            borderRadius: '8px',
+                                            background: '#f8fafc',
+                                            cursor: 'pointer'
+                                        }}
+                                        onMouseEnter={(e) => { e.currentTarget.style.borderColor = '#3b82f6'; e.currentTarget.style.background = '#eff6ff'; }}
+                                        onMouseLeave={(e) => { e.currentTarget.style.borderColor = '#e2e8f0'; e.currentTarget.style.background = '#f8fafc'; }}
+                                    >
+                                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem', minWidth: 0 }}>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                                                <span style={{ fontWeight: 700, color: '#1d4ed8', fontSize: '0.92rem' }}>
+                                                    Protocolo {formatProtocolDisplay(grp.protocolo)}
+                                                </span>
+                                                {grp.dataAtendimento && (
+                                                    <span style={{ fontSize: '0.78rem', color: '#475569', background: '#fff', padding: '0.1rem 0.45rem', borderRadius: '12px', border: '1px solid #cbd5e1' }}>
+                                                        {grp.dataAtendimento}
+                                                    </span>
+                                                )}
+                                                <span style={{ fontSize: '0.76rem', color: '#64748b' }}>
+                                                    Cód. Paciente: {grp.pacienteCode || 'N/I'}
+                                                </span>
+                                            </div>
+                                            <span style={{ fontWeight: 600, color: '#0f172a', fontSize: '0.88rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                                {grp.pacienteNome}
+                                            </span>
+                                            <span style={{ fontSize: '0.76rem', color: '#64748b' }}>
+                                                Origem: {formatAttendanceOrigin(grp.attendance_origin)} • Exames: {totalEx} ({pendEx} aguardando conferência)
+                                            </span>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            className="lab-btn lab-btn-primary"
+                                            style={{ padding: '0.35rem 0.75rem', fontSize: '0.8rem', whiteSpace: 'nowrap' }}
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                openConferenceGroupWithCheck(grp);
+                                            }}
+                                        >
+                                            Selecionar
+                                        </button>
+                                    </div>
+                                );
+                            })}
+                        </div>
+
+                        <div className="unsaved-result-modal-footer" style={{ marginTop: '12px' }}>
+                            <button
+                                type="button"
+                                className="unsaved-btn-neutral"
+                                onClick={() => setDisambiguationOptions(null)}
+                            >
+                                Cancelar
+                            </button>
+                        </div>
                     </div>
                 </div>
             )}
