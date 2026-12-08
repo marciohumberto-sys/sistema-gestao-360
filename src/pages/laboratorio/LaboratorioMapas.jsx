@@ -328,6 +328,142 @@ export const deduplicateExamsForPrint = (exams) => {
 };
 
 /**
+ * Regra unificada de visibilidade de exames em mapas manuais (compartilhada entre prévia, impressão e bloqueios).
+ * No setor HEMATOLOGIA, o exame HEMO (Hemograma Completo) não gera mapa manual de bancada.
+ */
+export const isHematologiaSectorName = (sectorName) => {
+    if (!sectorName) return false;
+    return String(sectorName)
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim()
+        .toUpperCase() === 'HEMATOLOGIA';
+};
+
+export const isManualMapHiddenExam = (exam, sectorName) => {
+    if (!isHematologiaSectorName(sectorName)) return false;
+    return String(exam?.code || '').trim().toUpperCase() === 'HEMO';
+};
+
+export const filterRenderableExamsForMap = (exams, sectorName) => {
+    if (!Array.isArray(exams) || exams.length === 0) return [];
+    return exams.filter(exam => !isManualMapHiddenExam(exam, sectorName));
+};
+
+export const inspectRenderableMapSnapshot = (lote, rawSnapshot = null) => {
+    const raw = rawSnapshot ?? lote?.document_snapshot ?? null;
+    const fallbackSector = lote?.sector_name || '';
+
+    if (!raw) {
+        return {
+            validSnapshot: false,
+            snapshot: null,
+            sectorName: fallbackSector,
+            isHematologia: isHematologiaSectorName(fallbackSector),
+            totalBlocks: 0,
+            totalSnapshotExams: 0,
+            renderableBlocksCount: 0,
+            renderableExamsCount: 0,
+            hiddenHemoExamsCount: 0,
+            isHemoOnlyEmptyMap: false,
+            hasRenderableExams: false
+        };
+    }
+
+    let snap = null;
+    try {
+        snap = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    } catch {
+        snap = null;
+    }
+
+    if (!snap || !Array.isArray(snap.patients)) {
+        return {
+            validSnapshot: false,
+            snapshot: null,
+            sectorName: fallbackSector,
+            isHematologia: isHematologiaSectorName(fallbackSector),
+            totalBlocks: 0,
+            totalSnapshotExams: 0,
+            renderableBlocksCount: 0,
+            renderableExamsCount: 0,
+            hiddenHemoExamsCount: 0,
+            isHemoOnlyEmptyMap: false,
+            hasRenderableExams: false
+        };
+    }
+
+    const sectorName = snap?.metadata?.sector?.name || fallbackSector;
+    const isHematologia = isHematologiaSectorName(sectorName);
+
+    let totalSnapshotExams = 0;
+    let renderableBlocksCount = 0;
+    let renderableExamsCount = 0;
+    let hiddenHemoExamsCount = 0;
+
+    for (const pat of snap.patients) {
+        const exams = Array.isArray(pat?.exams) ? pat.exams : [];
+        totalSnapshotExams += exams.length;
+
+        const visibleExams = filterRenderableExamsForMap(exams, sectorName);
+        hiddenHemoExamsCount += (exams.length - visibleExams.length);
+
+        if (visibleExams.length > 0) {
+            renderableBlocksCount += 1;
+            renderableExamsCount += deduplicateExamsForPrint(visibleExams).length;
+        }
+    }
+
+    const hasRenderableExams = renderableExamsCount > 0;
+    const isHemoOnlyEmptyMap = !hasRenderableExams && hiddenHemoExamsCount > 0;
+
+    return {
+        validSnapshot: true,
+        snapshot: snap,
+        sectorName,
+        isHematologia,
+        totalBlocks: snap.patients.length,
+        totalSnapshotExams,
+        renderableBlocksCount,
+        renderableExamsCount,
+        hiddenHemoExamsCount,
+        isHemoOnlyEmptyMap,
+        hasRenderableExams
+    };
+};
+
+export const buildNoResultsToastMessage = ({ isHematologia = false, hasRange = false } = {}) => {
+    if (isHematologia) {
+        return hasRange
+            ? 'Não existem exames manuais elegíveis para Hematologia na data e faixa de protocolos informados. O exame Hemograma Completo (HEMO) não gera mapa manual.'
+            : 'Não existem exames manuais elegíveis para Hematologia na data informada. O exame Hemograma Completo (HEMO) não gera mapa manual.';
+    }
+    return hasRange
+        ? 'Nenhum exame foi encontrado para a data, o setor e a faixa de protocolos informados.'
+        : 'Nenhum exame foi encontrado para a data e o setor informados.';
+};
+
+export const buildEmptyRenderableMapMessage = ({ isHemoOnlyEmptyMap = false, isPending = false } = {}) => {
+    const title = isHemoOnlyEmptyMap
+        ? 'Mapa manual não aplicável — Lote exclusivo de Hemograma Completo (HEMO)'
+        : 'Nenhum exame renderizável neste lote';
+
+    const description = isHemoOnlyEmptyMap
+        ? 'Os atendimentos deste lote no setor Hematologia contêm exclusivamente o exame Hemograma Completo (HEMO), que possui fluxo próprio e não gera mapa manual de bancada.'
+        : 'Este lote não possui exames elegíveis para renderização e impressão em mapa manual.';
+
+    const guidance = isPending
+        ? 'Este lote está com status Pendente. Cancele o lote para liberar o exame/atendimento sem comprometer o histórico.'
+        : 'A impressão e a confirmação de impressão estão bloqueadas para evitar a emissão de documentos em branco.';
+
+    const toastMessage = isHemoOnlyEmptyMap
+        ? `Este lote contém exclusivamente exames de Hemograma Completo (HEMO), que não geram mapa manual.${isPending ? ' Cancele o lote pendente para liberar o atendimento.' : ''}`
+        : `Este lote não possui exames renderizáveis para impressão de mapa manual.${isPending ? ' Cancele o lote pendente para liberar o atendimento.' : ''}`;
+
+    return { title, description, guidance, toastMessage };
+};
+
+/**
  * Ordena os blocos para renderização:
  * - Em lotes 2.0 / virtuais: ordenação numérica crescente por protocolo (ano, sequência > 9999) + desempate determinístico.
  * - Em lotes históricos 1.0: preserva estritamente a ordem original do snapshot.
@@ -631,6 +767,11 @@ export const buildMapaPrintHtml = ({
     customNamesMap = null,
     notesByAttendanceId = {}
 }) => {
+    const inspection = inspectRenderableMapSnapshot(lote, snapshot);
+    if (!inspection.validSnapshot || !inspection.hasRenderableExams) {
+        return null;
+    }
+
     const useProtocolLayout = isProtocolBatch(lote, snapshot);
 
     const cssStyles = `
@@ -868,16 +1009,13 @@ export const buildMapaPrintHtml = ({
     };
 
     const sectorName = snapshot.metadata?.sector?.name || 'SETOR DESCONHECIDO';
-    const isHematologia = sectorName.trim().toUpperCase() === 'HEMATOLOGIA';
     const isUrinalise = sectorName.trim().toUpperCase() === 'URINÁLISE' || sectorName.trim().toUpperCase() === 'URINALISE';
 
     let bodyHtml = '';
     const blocksToRender = prepareBlocksForRender(snapshot, useProtocolLayout);
 
     blocksToRender.forEach(pat => {
-        const examesVisiveis = isHematologia
-            ? (pat.exams || []).filter(exam => String(exam.code || '').trim().toUpperCase() !== 'HEMO')
-            : (pat.exams || []);
+        const examesVisiveis = filterRenderableExamsForMap(pat.exams, sectorName);
 
         if (examesVisiveis.length === 0) return;
 
@@ -1386,20 +1524,43 @@ const LaboratorioMapas = () => {
                 existing_attendance_exam_ids
             } = response || {};
 
+            const selectedSectorObj = sectoresOptions.find(sec => sec.id === filters.setor);
+            const selectedSectorIsHematologia = isHematologiaSectorName(
+                selectedSectorObj?.name || (sectorSearchText.includes(' - ') ? sectorSearchText.split(' - ').slice(1).join(' - ') : sectorSearchText)
+            );
+
             if (state === 'NO_RESULTS') {
-                const msg = rangeValidation.hasRange
-                    ? 'Nenhum exame foi encontrado para a data, o setor e a faixa de protocolos informados.'
-                    : 'Nenhum exame foi encontrado para a data e o setor informados.';
-                showToast(msg, 'warning');
+                showToast(
+                    buildNoResultsToastMessage({
+                        isHematologia: selectedSectorIsHematologia,
+                        hasRange: rangeValidation.hasRange
+                    }),
+                    'warning'
+                );
             } else if (state === 'BATCH_CREATED') {
-                showToast('Lote coletivo gerado com sucesso.', 'success');
+                const createdInspection = batch?.document_snapshot
+                    ? inspectRenderableMapSnapshot(batch, batch.document_snapshot)
+                    : null;
+
                 if (batch && batch.id) {
                     setLotes(listaAtual => {
                         const novaLista = listaAtual.filter(l => l.id !== batch.id);
                         return [batch, ...novaLista];
                     });
                     handleSelectLote(batch.id);
-                    setPendingAutoPrintBatchId(batch.id);
+
+                    if (!createdInspection || createdInspection.hasRenderableExams) {
+                        showToast('Lote coletivo gerado com sucesso.', 'success');
+                        setPendingAutoPrintBatchId(batch.id);
+                    } else {
+                        const emptyMsg = buildEmptyRenderableMapMessage({
+                            isHemoOnlyEmptyMap: createdInspection.isHemoOnlyEmptyMap,
+                            isPending: batch.status === 'PENDING'
+                        });
+                        showToast(emptyMsg.toastMessage, 'warning');
+                    }
+                } else {
+                    showToast('Lote coletivo gerado com sucesso.', 'success');
                 }
                 await carregarLotes(batch?.id);
                 laboratorioMapasService.carregarEstatisticas(currentTenantId).then(setEstatisticas);
@@ -1498,8 +1659,18 @@ const LaboratorioMapas = () => {
                 });
                 
                 if (vLote) {
-                    showToast('Mapa existente localizado e preparado para impressão.', 'success');
-                    handleImprimirDocumento(vLote, mergedNamesMap);
+                    const virtualInspection = inspectRenderableMapSnapshot(vLote, vLote.document_snapshot);
+                    if (!virtualInspection.hasRenderableExams) {
+                        const hasPendingVirtual = (vLote.participatingPendingIds?.length || 0) > 0;
+                        const emptyMsg = buildEmptyRenderableMapMessage({
+                            isHemoOnlyEmptyMap: virtualInspection.isHemoOnlyEmptyMap,
+                            isPending: hasPendingVirtual
+                        });
+                        showToast(emptyMsg.toastMessage, 'warning');
+                    } else {
+                        showToast('Mapa existente localizado e preparado para impressão.', 'success');
+                        handleImprimirDocumento(vLote, mergedNamesMap);
+                    }
                 } else {
                     showToast(
                         consolidationError || 'Não foi possível montar a impressão consolidada com segurança para os protocolos solicitados.',
@@ -1532,9 +1703,15 @@ const LaboratorioMapas = () => {
             return showToast('Snapshot do documento corrompido ou ausente.', 'error');
         }
 
-        const printWindow = window.open('', '_blank', 'width=900,height=700');
-        if (!printWindow) {
-            return showToast('Não foi possível abrir a janela de impressão.', 'error');
+        const inspection = inspectRenderableMapSnapshot(lote, snapshot);
+        if (!inspection.hasRenderableExams) {
+            const isPendingState = lote.status === 'PENDING'
+                || Boolean(lote.isVirtual && lote.participatingPendingIds && lote.participatingPendingIds.length > 0);
+            const emptyMsg = buildEmptyRenderableMapMessage({
+                isHemoOnlyEmptyMap: inspection.isHemoOnlyEmptyMap,
+                isPending: isPendingState
+            });
+            return showToast(emptyMsg.toastMessage, 'warning');
         }
 
         const dataHoraImpressao = `${formatDate(todayDate)} ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
@@ -1547,6 +1724,15 @@ const LaboratorioMapas = () => {
             customNamesMap: customNamesMap || patientNamesById,
             notesByAttendanceId: attendanceNotesById
         });
+
+        if (!htmlContent) {
+            return showToast('Não há exames renderizáveis para impressão neste lote.', 'warning');
+        }
+
+        const printWindow = window.open('', '_blank', 'width=900,height=700');
+        if (!printWindow) {
+            return showToast('Não foi possível abrir a janela de impressão.', 'error');
+        }
 
         printWindow.document.write(htmlContent);
         printWindow.document.close();
@@ -1609,11 +1795,41 @@ const LaboratorioMapas = () => {
         setLoadingAction(true);
         try {
             if (confirmModal.type === 'PRINT_VIRTUAL') {
-                for (const bId of confirmModal.batchIds) {
+                const validBatchIds = [];
+                for (const bId of (confirmModal.batchIds || [])) {
+                    let bObj = lotes.find(l => l.id === bId);
+                    if (!bObj || !bObj.document_snapshot) {
+                        const detalhes = await laboratorioMapasService.buscarDetalhesLote(currentTenantId, bId);
+                        if (detalhes) bObj = { ...(bObj || {}), ...detalhes };
+                    }
+                    if (bObj && inspectRenderableMapSnapshot(bObj, bObj.document_snapshot).hasRenderableExams) {
+                        validBatchIds.push(bId);
+                    }
+                }
+
+                if (validBatchIds.length === 0) {
+                    setConfirmModal({ visible: false, type: '', loteId: null, message: '', batchIds: [] });
+                    showToast('Não é permitido confirmar a impressão de lotes sem exames renderizáveis.', 'warning');
+                    return;
+                }
+
+                for (const bId of validBatchIds) {
                     await laboratorioMapasService.marcarLoteComoImpresso({ tenantId: currentTenantId, batchId: bId });
                 }
                 showToast('Lotes marcados como impressos.', 'success');
             } else {
+                let targetLote = lotes.find(l => l.id === confirmModal.loteId);
+                if (!targetLote || !targetLote.document_snapshot) {
+                    const detalhes = await laboratorioMapasService.buscarDetalhesLote(currentTenantId, confirmModal.loteId);
+                    if (detalhes) targetLote = { ...(targetLote || {}), ...detalhes };
+                }
+
+                if (!targetLote || !inspectRenderableMapSnapshot(targetLote, targetLote.document_snapshot).hasRenderableExams) {
+                    setConfirmModal({ visible: false, type: '', loteId: null, message: '', batchIds: [] });
+                    showToast('Não é permitido confirmar a impressão de um lote sem exames renderizáveis.', 'warning');
+                    return;
+                }
+
                 await laboratorioMapasService.marcarLoteComoImpresso({
                     tenantId: currentTenantId,
                     batchId: confirmModal.loteId
@@ -1682,6 +1898,8 @@ const LaboratorioMapas = () => {
     }
 
     const previewUsesProtocolLayout = selectedLote && previewSnap ? isProtocolBatch(selectedLote, previewSnap) : false;
+    const previewInspection = selectedLote && previewSnap ? inspectRenderableMapSnapshot(selectedLote, previewSnap) : null;
+    const previewHasRenderableExams = Boolean(previewInspection?.hasRenderableExams);
 
     // Calcula resumo dinâmico
     let totalPacientes = 0;
@@ -2036,11 +2254,33 @@ const LaboratorioMapas = () => {
                     <div className="lab-print-actions">
                         <span className="lab-preview-title">Prévia do Lote</span>
                         <div className="lab-preview-btn-group">
+                            {selectedLote?.status === 'PENDING' && previewInspection && !previewHasRenderableExams && canWriteLaboratorio(tenantLink?.role) && (
+                                <button
+                                    className="lab-btn lab-btn-sm lab-btn-danger"
+                                    onClick={() => handleSolicitarCancelamento(selectedLote.id)}
+                                >
+                                    <XCircle size={14} /> Cancelar lote
+                                </button>
+                            )}
                             {selectedLote?.status === 'PENDING' && (
-                                <button className="lab-btn lab-btn-sm lab-btn-primary" onClick={() => handleImprimirDocumento(selectedLote)}><Printer size={14} /> Imprimir</button>
+                                <button
+                                    className="lab-btn lab-btn-sm lab-btn-primary"
+                                    onClick={() => handleImprimirDocumento(selectedLote)}
+                                    disabled={Boolean(previewInspection && !previewHasRenderableExams)}
+                                    title={previewInspection && !previewHasRenderableExams ? 'Impressão bloqueada: lote sem exames manuais renderizáveis' : 'Imprimir mapa'}
+                                >
+                                    <Printer size={14} /> Imprimir
+                                </button>
                             )}
                             {selectedLote?.status === 'PRINTED' && (
-                                <button className="lab-btn lab-btn-sm lab-btn-success" onClick={() => handleImprimirDocumento(selectedLote)}><Printer size={14} /> Reimprimir</button>
+                                <button
+                                    className="lab-btn lab-btn-sm lab-btn-success"
+                                    onClick={() => handleImprimirDocumento(selectedLote)}
+                                    disabled={Boolean(previewInspection && !previewHasRenderableExams)}
+                                    title={previewInspection && !previewHasRenderableExams ? 'Reimpressão bloqueada: lote sem exames manuais renderizáveis' : 'Reimprimir mapa'}
+                                >
+                                    <Printer size={14} /> Reimprimir
+                                </button>
                             )}
                         </div>
                     </div>
@@ -2055,6 +2295,53 @@ const LaboratorioMapas = () => {
                             <div className="empty-state"><Loader2 size={24} className="animate-spin" /> Carregando prévia...</div>
                         ) : !previewSnap || !previewSnap.patients ? (
                             <div className="empty-state">Lote sem snapshot válido.</div>
+                        ) : !previewHasRenderableExams ? (
+                            (() => {
+                                const emptyInfo = buildEmptyRenderableMapMessage({
+                                    isHemoOnlyEmptyMap: Boolean(previewInspection?.isHemoOnlyEmptyMap),
+                                    isPending: selectedLote.status === 'PENDING'
+                                });
+                                return (
+                                    <div
+                                        className="lab-empty-renderable-notice"
+                                        style={{
+                                            maxWidth: '620px',
+                                            margin: '3rem auto',
+                                            background: '#ffffff',
+                                            border: '1px solid #fcd34d',
+                                            borderLeft: '4px solid #f59e0b',
+                                            borderRadius: '10px',
+                                            padding: '1.5rem',
+                                            boxShadow: '0 4px 6px -1px rgba(0, 0, 0, 0.05)',
+                                            display: 'flex',
+                                            flexDirection: 'column',
+                                            gap: '0.75rem',
+                                            color: '#1e293b'
+                                        }}
+                                    >
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', fontWeight: 700, fontSize: '1rem', color: '#92400e' }}>
+                                            <AlertCircle size={20} style={{ color: '#d97706', flexShrink: 0 }} />
+                                            <span>{emptyInfo.title}</span>
+                                        </div>
+                                        <p style={{ margin: 0, fontSize: '0.9rem', lineHeight: 1.5, color: '#334155' }}>
+                                            {emptyInfo.description}
+                                        </p>
+                                        <p style={{ margin: 0, fontSize: '0.88rem', lineHeight: 1.5, fontWeight: 600, color: selectedLote.status === 'PENDING' ? '#b45309' : '#475569' }}>
+                                            {emptyInfo.guidance}
+                                        </p>
+                                        {selectedLote.status === 'PENDING' && canWriteLaboratorio(tenantLink?.role) && (
+                                            <div style={{ marginTop: '0.5rem' }}>
+                                                <button
+                                                    className="lab-btn lab-btn-danger"
+                                                    onClick={() => handleSolicitarCancelamento(selectedLote.id)}
+                                                >
+                                                    <XCircle size={16} /> Cancelar lote pendente
+                                                </button>
+                                            </div>
+                                        )}
+                                    </div>
+                                );
+                            })()
                         ) : (
                             <div className="lab-paper-mock">
                                 <div className="lab-paper-header">
@@ -2096,8 +2383,8 @@ const LaboratorioMapas = () => {
                                         );
                                     };
 
-                                    const sectorName = (previewSnap.metadata?.sector?.name || '').trim().toUpperCase();
-                                    const isHematologia = sectorName === 'HEMATOLOGIA';
+                                    const rawSectorName = previewSnap.metadata?.sector?.name || '';
+                                    const sectorName = rawSectorName.trim().toUpperCase();
                                     const isUrinalise = sectorName === 'URINÁLISE' || sectorName === 'URINALISE';
                                     const blocksToRender = prepareBlocksForRender(previewSnap, previewUsesProtocolLayout);
 
@@ -2110,9 +2397,7 @@ const LaboratorioMapas = () => {
                                             : null;
                                         const blockKey = pat?.attendance_id || `${pat?.patient_id || idx}_${idx}`;
                                         
-                                        const examesVisiveis = isHematologia
-                                            ? (pat.exams || []).filter(exam => String(exam.code || '').trim().toUpperCase() !== 'HEMO')
-                                            : (pat.exams || []);
+                                        const examesVisiveis = filterRenderableExamsForMap(pat.exams, rawSectorName);
 
                                         if (examesVisiveis.length === 0) return null;
 
