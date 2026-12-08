@@ -66,6 +66,15 @@ const formatCpfWithMask = (digits11) => {
     return digits11.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, '$1.$2.$3-$4');
 };
 
+// Referência operacional: compara ano e sequência sem perder zeros à esquerda.
+const parseLaudosProtocol = (value) => {
+    const raw = String(value ?? '').trim();
+    const match = /^(?:LAB-)?(\d{4})-(\d+)$/i.exec(raw);
+    if (match) return { year: match[1], sequence: match[2].replace(/^0+(?=\d)/, '') };
+    if (/^\d+$/.test(raw)) return { year: null, sequence: raw.replace(/^0+(?=\d)/, '') };
+    return null;
+};
+
 export const laboratorioLaudosService = {
     formatDateOnly: (dateString) => {
         if (!dateString) return '-';
@@ -79,6 +88,9 @@ export const laboratorioLaudosService = {
     buscarLaudos: async (filters = {}) => {
         try {
             const activeCategory = normalizeLaudosCategory(filters.categoria);
+            const tenantId = filters.tenantId || null;
+            const rawProtocol = String(filters.protocol ?? '').trim();
+            const protocolReference = parseLaudosProtocol(rawProtocol);
             let citologiaExamIds = [];
             if (activeCategory) {
                 citologiaExamIds = await resolveCitologiaExamIds(filters.tenantId || null);
@@ -95,6 +107,7 @@ export const laboratorioLaudosService = {
 
             if (rawPatientSearch || rawPatientCode) {
                 let patQuery = supabase.from('lab_patients').select('id, full_name, cpf, rg');
+                if (tenantId) patQuery = patQuery.eq('tenant_id', tenantId);
                 const normalizedDocSearch = normalizeDocumentValue(rawPatientSearch);
                 const sanitizedNameSearch = sanitizePostgrestFilterText(rawPatientSearch);
 
@@ -172,24 +185,33 @@ export const laboratorioLaudosService = {
                 if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
                     attendancesQuery = supabase
                         .from('lab_attendances')
-                        .select('id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams!inner(exam_id, collection_date, collection_time)')
+                        .select('id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams!inner(id, exam_id, collection_date, collection_time)')
                         .in('lab_attendance_exams.exam_id', citologiaExamIds);
                 } else if (activeCategory === LAB_EXAM_CATEGORIES.GERAIS && citologiaExamIds.length > 0) {
                     attendancesQuery = supabase
                         .from('lab_attendances')
-                        .select('id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams!inner(exam_id, collection_date, collection_time)')
+                        .select('id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams!inner(id, exam_id, collection_date, collection_time)')
                         .not('lab_attendance_exams.exam_id', 'in', `(${citologiaExamIds.join(',')})`);
                 } else {
                     attendancesQuery = supabase
                         .from('lab_attendances')
-                        .select('id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams(exam_id, collection_date, collection_time)');
+                        .select('id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams(id, exam_id, collection_date, collection_time)');
                 }
                 
                 if (matchedPatientIds) {
                     attendancesQuery = attendancesQuery.in('patient_id', matchedPatientIds);
                 }
-                if (filters.protocol) {
-                    attendancesQuery = attendancesQuery.ilike('protocol_number', `%${filters.protocol}%`);
+                if (tenantId) attendancesQuery = attendancesQuery.eq('tenant_id', tenantId);
+                if (protocolReference) {
+                    const { year, sequence } = protocolReference;
+                    // Pré-filtro no banco; a comparação numérica exata abaixo elimina sufixos maiores.
+                    if (year) {
+                        attendancesQuery = attendancesQuery.or(`protocol_number.ilike.LAB-${year}-%${sequence},protocol_number.ilike.${year}-%${sequence}`);
+                    } else {
+                        attendancesQuery = attendancesQuery.ilike('protocol_number', `%-%${sequence}`);
+                    }
+                } else if (rawProtocol) {
+                    attendancesQuery = attendancesQuery.eq('protocol_number', rawProtocol);
                 }
                 if (filters.date) {
                     attendancesQuery = attendancesQuery.gte('attendance_date', `${filters.date}T00:00:00Z`)
@@ -202,16 +224,29 @@ export const laboratorioLaudosService = {
                 attendancesQuery = attendancesQuery
                     .order('attendance_date', { ascending: false })
                     .order('created_at', { ascending: false })
+                    .order('id', { ascending: false })
                     .range(currentOffset, currentOffset + FETCH_SIZE - 1);
                     
-                const { data: attendancesChunk, error: attError } = await attendancesQuery;
+                const { data: rawAttendancesChunk, error: attError } = await attendancesQuery;
                 if (attError) throw attError;
                 
-                if (!attendancesChunk || attendancesChunk.length === 0) {
+                if (!rawAttendancesChunk || rawAttendancesChunk.length === 0) {
                     hasMore = false;
                     break;
                 }
                 
+                const attendancesChunk = protocolReference
+                    ? rawAttendancesChunk.filter(a => {
+                        const parsed = parseLaudosProtocol(a.protocol_number);
+                        return parsed?.year != null && parsed.sequence === protocolReference.sequence &&
+                            (!protocolReference.year || parsed.year === protocolReference.year);
+                    })
+                    : rawAttendancesChunk;
+                if (attendancesChunk.length === 0) {
+                    if (rawAttendancesChunk.length < FETCH_SIZE) hasMore = false;
+                    else currentOffset += FETCH_SIZE;
+                    continue;
+                }
                 const chunkAttIds = attendancesChunk.map(a => a.id);
                 
                 let query = supabase.from('lab_results').select('id, attendance_id, exam_id, status').in('attendance_id', chunkAttIds);
@@ -275,7 +310,7 @@ export const laboratorioLaudosService = {
                     }
                 }
                 
-                if (attendancesChunk.length < FETCH_SIZE) {
+                if (rawAttendancesChunk.length < FETCH_SIZE) {
                     hasMore = false;
                 } else {
                     currentOffset += FETCH_SIZE;
@@ -296,7 +331,7 @@ export const laboratorioLaudosService = {
                 const chunk = attIds.slice(i, i + 100);
                 let query = supabase
                     .from('lab_results')
-                    .select('id, attendance_id, exam_id, status, created_at, general_observation, typed_at, checked_at, released_at, responsible_name, responsible_crbm, responsible_signature_path, last_printed_at, last_downloaded_at, analyzer_name')
+                    .select('id, attendance_id, attendance_exam_id, exam_id, status, created_at, general_observation, typed_at, checked_at, released_at, responsible_name, responsible_crbm, responsible_signature_path, last_printed_at, last_downloaded_at, analyzer_name')
                     .in('attendance_id', chunk);
 
                 if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
@@ -399,7 +434,11 @@ export const laboratorioLaudosService = {
                     }
                     return true;
                 });
-                const attExam = categoryAttExams.find(ae => ae.exam_id === r.exam_id);
+                const attExam =
+                    (r.attendance_exam_id
+                        ? categoryAttExams.find(ae => ae.id === r.attendance_exam_id)
+                        : null) ||
+                    categoryAttExams.find(ae => ae.exam_id === r.exam_id);
 
                 let idade = '';
                 if (pat.birth_date) {
@@ -444,6 +483,7 @@ export const laboratorioLaudosService = {
                     attendance_time: att.attendance_time,
                     attendance_created_at: att.created_at,
                     created_at: att.created_at,
+                    exam_collection_date: attExam?.collection_date || null,
                     collection_date: attExam?.collection_date || att.attendance_date || null,
                     collection_time: attExam?.collection_time || att.attendance_time || null,
                     status: r.status,

@@ -2462,6 +2462,14 @@
     text-transform: uppercase;
 }
 
+.laudo-citologia-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
 .laudo-citologia-protocol-box {
     display: inline-block;
     padding: 3px 10px;
@@ -2608,5 +2616,35 @@
 @media print {
     .lab-laudos-category-tabs {
         display: none !important;
+    }
+}
+
+/* Laudos: filtros e fila compactos, exclusivos da tela (não afeta os PDFs). */
+@media screen {
+    .lab-laudos-container .lab-filters-grid.laudos-first-row-flex.laudos-filters-v2 {
+        display: grid !important;
+        grid-template-columns: minmax(125px, 1fr) minmax(120px, 1fr) minmax(145px, 1.7fr) minmax(100px, .8fr) minmax(120px, 1.15fr) minmax(100px, 1fr) minmax(90px, .7fr) !important;
+        gap: 8px !important;
+    }
+    .lab-laudos-container .lab-filters-grid.laudos-first-row-flex.laudos-filters-v2 > div {
+        min-width: 0 !important; width: 100% !important; margin: 0 !important; flex: initial !important;
+    }
+    .lab-laudos-container .laudos-filters-v2 label { white-space: nowrap; font-size: .7rem; }
+    .lab-laudos-container .laudos-filters-v2 input,
+    .lab-laudos-container .laudos-filters-v2 select { min-width: 0 !important; width: 100% !important; padding-inline: 8px; }
+    .lab-laudos-container .laudos-filters-v2 .lab-filter-actions button { height: 36px !important; min-height: 36px !important; padding-inline: 8px !important; justify-content: center; }
+    .lab-laudos-container .laudos-queue-heading { gap: 6px; }
+    .lab-laudos-container .laudos-queue-heading .lab-card-title { font-size: .85rem; white-space: nowrap; }
+    .lab-laudos-container .laudos-queue-heading .lab-badge { white-space: nowrap; flex-shrink: 0; }
+    .lab-laudos-container .laudos-queue-identification { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .lab-laudos-container .laudos-queue-protocol { color: #1d4ed8; font-size: .83rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+    .lab-laudos-container .laudos-queue-date { font-size: .72rem; color: #64748b; white-space: nowrap; flex-shrink: 0; }
+    .lab-laudos-container .laudos-queue-name { font-size: .85rem; font-weight: 600; color: #0f172a; line-height: 1.3; margin-top: 4px; overflow-wrap: anywhere; }
+    .lab-laudos-container .laudos-queue-meta { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; color: #64748b; font-size: .68rem; margin-top: 3px; }
+    @media (max-width: 1250px) {
+        .lab-laudos-container .lab-filters-grid.laudos-first-row-flex.laudos-filters-v2 { grid-template-columns: repeat(4, minmax(0, 1fr)) !important; }
+    }
+    @media (max-width: 800px) {
+        .lab-laudos-container .lab-filters-grid.laudos-first-row-flex.laudos-filters-v2 { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
     }
 }

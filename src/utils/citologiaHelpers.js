@@ -162,6 +162,17 @@ export function splitCitologiaTextIntoChunks(rawText, maxChunkChars = 650) {
     return chunks;
 }
 
+export function formatCitologiaCollectionDate(value) {
+    if (!value) return 'Não informada';
+    const str = String(value).trim();
+    if (!str) return 'Não informada';
+    if (/^\d{2}\/\d{2}\/\d{4}$/.test(str)) return str;
+    const match = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!match) return 'Não informada';
+    const [, year, month, day] = match;
+    return `${day}/${month}/${year}`;
+}
+
 export function buildCitologiaReportData(selectedExam, examDetails = []) {
     const orderedParams = sortCitologiaParameters(examDetails || []);
     const paramByCode = new Map();
@@ -174,6 +185,11 @@ export function buildCitologiaReportData(selectedExam, examDetails = []) {
 
     const protocolParam = paramByCode.get(CITOLOGIA_PARAM_CODES.PROTOCOLO_CITOLOGIA) || null;
     const protocolValue = getCitologiaRawValue(protocolParam).trim();
+    const rawExamCollectionDate =
+        selectedExam && Object.prototype.hasOwnProperty.call(selectedExam, 'exam_collection_date')
+            ? selectedExam.exam_collection_date
+            : (selectedExam?.attendance_exam?.collection_date ?? null);
+    const collectionDateValue = formatCitologiaCollectionDate(rawExamCollectionDate);
 
     const blocks = [
         {
@@ -181,7 +197,9 @@ export function buildCitologiaReportData(selectedExam, examDetails = []) {
             kind: 'header',
             title: CITOLOGIA_REPORT_TITLE,
             protocolLabel: CITOLOGIA_PARAM_LABELS[CITOLOGIA_PARAM_CODES.PROTOCOLO_CITOLOGIA],
-            protocolValue
+            protocolValue,
+            collectionDateLabel: 'Data da coleta',
+            collectionDateValue
         }
     ];
 

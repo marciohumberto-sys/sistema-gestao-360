@@ -11,7 +11,7 @@ import JSZip from 'jszip';
 import './LaboratorioConferencia.css';
 import './LaboratorioLaudos.css';
 import { laboratorioLaudosService } from '../../services/api/laboratorioLaudos.service';
-import { ATTENDANCE_ORIGINS, formatAttendanceOrigin, parseHemoNumber, formatHemoResultValue, formatHemoReferenceText, resolveHemoReference, expandHemogramaMorphologyAbbreviations, formatDateTimeRecife, formatDateOnlyBR, formatTimeOnly, normalizeString, POSTOS_UNIDADES_ORDENADOS, TODAS_ORIGENS } from '../../utils/laboratorioHelpers';
+import { ATTENDANCE_ORIGINS, formatAttendanceOrigin, parseHemoNumber, formatHemoResultValue, formatHemoReferenceText, resolveHemoReference, expandHemogramaMorphologyAbbreviations, formatDateTimeRecife, formatDateOnlyBR, formatTimeOnly, normalizeString, formatProtocolDisplay, buildZipPdfFileName, POSTOS_UNIDADES_ORDENADOS, TODAS_ORIGENS } from '../../utils/laboratorioHelpers';
 import {
     LAB_EXAM_CATEGORIES,
     isCitologiaExam,
@@ -343,7 +343,7 @@ const HemogramaCompactoCompleto = ({ selectedExam, examDetails, statusReal, pati
                 <div className="hemo-patient-col">
                     <div><span className="hemo-lbl">Paciente:</span> {selectedExam.pacienteNome}</div>
                     <div><span className="hemo-lbl">Médico:</span> {selectedExam.medico || 'NÃO INFORMADO'}</div>
-                    <div><span className="hemo-lbl">Cód. Paciente:</span> {patientCode || selectedExam.pacienteCode || selectedExam.patientCode || '---'}</div>
+                    <div><span className="hemo-lbl">Protocolo:</span> <strong>{formatProtocolDisplay(selectedExam?.protocolo, '---')}</strong><span style={{ fontSize: '9px', marginLeft: '10px' }}>Cód. Paciente: {patientCode || selectedExam.pacienteCodigo || selectedExam.pacienteCode || selectedExam.patientCode || '---'}</span></div>
                     <div><span className="hemo-lbl">Data Nasc.:</span> {selectedExam.pacienteDataNascimento}</div>
                     <div>
                         <span className="hemo-lbl">Cadastro:</span> {formatCompactDateTime(selectedExam?.attendance_created_at || selectedExam?.created_at)}
@@ -653,7 +653,7 @@ const LaudoURI = ({ selectedExam, examDetails, formatDateTimeH, patientCode, for
                     <div className="hemo-patient-col">
                         <div><span className="hemo-lbl">Paciente:</span> {selectedExam?.pacienteNome}</div>
                         <div><span className="hemo-lbl">Médico:</span> {selectedExam?.medico || 'NÃO INFORMADO'}</div>
-                        <div><span className="hemo-lbl">Cód. Paciente:</span> {patientCode || selectedExam?.pacienteCode || selectedExam?.patientCode || '---'}</div>
+                        <div><span className="hemo-lbl">Protocolo:</span> <strong>{formatProtocolDisplay(selectedExam?.protocolo, '---')}</strong><span style={{ fontSize: '9px', marginLeft: '10px' }}>Cód. Paciente: {patientCode || selectedExam?.pacienteCodigo || selectedExam?.pacienteCode || selectedExam?.patientCode || '---'}</span></div>
                         <div><span className="hemo-lbl">Data Nasc.:</span> {selectedExam?.pacienteDataNascimento}</div>
                         <div>
                             <span className="hemo-lbl">Cadastro:</span> {formatCompactDateTime(selectedExam?.attendance_created_at || selectedExam?.created_at)}
@@ -827,7 +827,7 @@ const LaudoPAR = ({ selectedExam, examDetails, formatDateTimeH, patientCode, for
                     <div className="hemo-patient-col">
                         <div><span className="hemo-lbl">Paciente:</span> {selectedExam?.pacienteNome}</div>
                         <div><span className="hemo-lbl">Médico:</span> {selectedExam?.medico || 'NÃO INFORMADO'}</div>
-                        <div><span className="hemo-lbl">Cód. Paciente:</span> {patientCode || selectedExam?.pacienteCode || selectedExam?.patientCode || '---'}</div>
+                        <div><span className="hemo-lbl">Protocolo:</span> <strong>{formatProtocolDisplay(selectedExam?.protocolo, '---')}</strong><span style={{ fontSize: '9px', marginLeft: '10px' }}>Cód. Paciente: {patientCode || selectedExam?.pacienteCodigo || selectedExam?.pacienteCode || selectedExam?.patientCode || '---'}</span></div>
                         <div><span className="hemo-lbl">Data Nasc.:</span> {selectedExam?.pacienteDataNascimento}</div>
                         <div>
                             <span className="hemo-lbl">Cadastro:</span> {formatCompactDateTime(selectedExam?.attendance_created_at || selectedExam?.created_at)}
@@ -947,11 +947,19 @@ const LaudoCitologia = ({
                     data-cit-block-index={absoluteIndex}
                 >
                     <h3 className="laudo-citologia-title">{block.title}</h3>
-                    <div className="laudo-citologia-protocol-box">
-                        <span className="laudo-citologia-protocol-label">{block.protocolLabel}:</span>{' '}
-                        <span className="laudo-citologia-protocol-value">
-                            {block.protocolValue || '---'}
-                        </span>
+                    <div className="laudo-citologia-meta-row">
+                        <div className="laudo-citologia-protocol-box">
+                            <span className="laudo-citologia-protocol-label">{block.protocolLabel}:</span>{' '}
+                            <span className="laudo-citologia-protocol-value">
+                                {block.protocolValue || '---'}
+                            </span>
+                        </div>
+                        <div className="laudo-citologia-protocol-box">
+                            <span className="laudo-citologia-protocol-label">{block.collectionDateLabel}:</span>{' '}
+                            <span className="laudo-citologia-protocol-value">
+                                {block.collectionDateValue || 'Não informada'}
+                            </span>
+                        </div>
                     </div>
                 </div>
             );
@@ -1009,7 +1017,7 @@ const LaudoCitologia = ({
                     <div className="hemo-patient-col">
                         <div><span className="hemo-lbl">Paciente:</span> {selectedExam?.pacienteNome}</div>
                         <div><span className="hemo-lbl">Médico:</span> {selectedExam?.medico || 'NÃO INFORMADO'}</div>
-                        <div><span className="hemo-lbl">Cód. Paciente:</span> {patientCode || selectedExam?.pacienteCode || selectedExam?.patientCode || '---'}</div>
+                        <div><span className="hemo-lbl">Protocolo:</span> <strong>{formatProtocolDisplay(selectedExam?.protocolo, '---')}</strong><span style={{ fontSize: '9px', marginLeft: '10px' }}>Cód. Paciente: {patientCode || selectedExam?.pacienteCodigo || selectedExam?.pacienteCode || selectedExam?.patientCode || '---'}</span></div>
                         <div><span className="hemo-lbl">Data Nasc.:</span> {selectedExam?.pacienteDataNascimento}</div>
                         <div>
                             <span className="hemo-lbl">Cadastro:</span> {formatCompactDateTime(selectedExam?.attendance_created_at || selectedExam?.created_at)}
@@ -1628,7 +1636,7 @@ const LaudoExameSimples = ({ selectedExam, examDetails, loadingDetails, formatDa
                     <div className="hemo-patient-col">
                         <div><span className="hemo-lbl">Paciente:</span> {selectedExam?.pacienteNome}</div>
                         <div><span className="hemo-lbl">Médico:</span> {selectedExam?.medico || 'NÃO INFORMADO'}</div>
-                        <div><span className="hemo-lbl">Cód. Paciente:</span> {patientCode || selectedExam?.pacienteCode || selectedExam?.patientCode || '---'}</div>
+                        <div><span className="hemo-lbl">Protocolo:</span> <strong>{formatProtocolDisplay(selectedExam?.protocolo, '---')}</strong><span style={{ fontSize: '9px', marginLeft: '10px' }}>Cód. Paciente: {patientCode || selectedExam?.pacienteCodigo || selectedExam?.pacienteCode || selectedExam?.patientCode || '---'}</span></div>
                         <div><span className="hemo-lbl">Data Nasc.:</span> {selectedExam?.pacienteDataNascimento}</div>
                         <div>
                             <span className="hemo-lbl">Cadastro:</span> {formatCompactDateTime(selectedExam?.attendance_created_at || selectedExam?.created_at)}
@@ -2148,7 +2156,7 @@ const LaudoA4Page = ({ pageExamData, pageNumber, patientCode, selectedProtocol, 
                 <div className="hemo-patient-col">
                     <div><span className="hemo-lbl">Paciente:</span> {firstExam?.pacienteNome}</div>
                     <div><span className="hemo-lbl">Médico:</span> {firstExam?.medico || 'NÃO INFORMADO'}</div>
-                    <div><span className="hemo-lbl">Cód. Paciente:</span> {patientCode || firstExam?.pacienteCode || firstExam?.patientCode || '---'}</div>
+                    <div><span className="hemo-lbl">Protocolo:</span> <strong>{formatProtocolDisplay(firstExam?.protocolo || selectedProtocol?.protocolo, '---')}</strong><span style={{ fontSize: '9px', marginLeft: '10px' }}>Cód. Paciente: {patientCode || firstExam?.pacienteCodigo || firstExam?.pacienteCode || firstExam?.patientCode || '---'}</span></div>
                     <div><span className="hemo-lbl">Data Nasc.:</span> {firstExam?.pacienteDataNascimento}</div>
                     <div>
                         <span className="hemo-lbl">Cadastro:</span> {formatCompactDateTime(firstExam?.attendance_created_at || firstExam?.created_at)}
@@ -2232,6 +2240,7 @@ const LaboratorioLaudos = () => {
         date: '',
         patient: '',
         patientCode: '',
+        protocol: '',
         status: 'LIBERADO',
         attendance_origin: ''
     });
@@ -2558,8 +2567,11 @@ const LaboratorioLaudos = () => {
     }, [selectedProtocol?.protocolo, activeCategory]);
 
     useEffect(() => {
+        if (loading) return;
+        const explicitReference = Boolean(activeFilters.protocol?.trim() || activeFilters.patientCode?.trim());
+        const requiresSelection = explicitReference && (groupedProtocols.length > 1 || hasMore);
         if (groupedProtocols.length > 0 && selectedProtocol === null) {
-            setSelectedProtocol(groupedProtocols[0]);
+            if (!requiresSelection) setSelectedProtocol(groupedProtocols[0]);
         } else if (groupedProtocols.length === 0) {
             setSelectedProtocol(null);
             setSelectedExam(null);
@@ -2577,12 +2589,12 @@ const LaboratorioLaudos = () => {
                     }
                 }
             } else {
-                setSelectedProtocol(groupedProtocols[0]);
+                setSelectedProtocol(requiresSelection ? null : groupedProtocols[0]);
                 setSelectedExam(null);
                 setExamDetails([]);
             }
         }
-    }, [groupedProtocols, selectedProtocol, searchResults]); // depend on searchResults to force update
+    }, [groupedProtocols, selectedProtocol, searchResults, activeFilters, hasMore, loading]); // depend on searchResults to force update
 
     useEffect(() => {
         if (selectedProtocol && selectedProtocol.exams.length > 0 && !selectedExam) {
@@ -4081,8 +4093,8 @@ const LaboratorioLaudos = () => {
                 const firstExamData =
                     paginationPlan?.[0]?.exams?.[0] || completePreviewExamData?.[0];
 
-                const rawPatientCode =
-                    selectedProtocol?.pacienteCode || firstExamData?.exam?.pacienteCode || firstExamData?.exam?.patientCode;
+                const rawProtocol =
+                    formatProtocolDisplay(selectedProtocol?.protocolo || firstExamData?.exam?.protocolo, '') || selectedProtocol?.attendance_id || firstExamData?.exam?.attendance_id || firstExamData?.exam?.id;
 
                 const rawPatientName =
                     selectedProtocol?.pacienteNome || firstExamData?.exam?.pacienteNome;
@@ -4095,15 +4107,15 @@ const LaboratorioLaudos = () => {
                         .replace(/[^A-Z0-9]+/g, '-')
                         .replace(/^-+|-+$/g, '');
 
-                const patientCodeForFile =
-                    sanitizeFilePart(rawPatientCode);
+                const protocolForFile =
+                    sanitizeFilePart(rawProtocol);
 
                 const patientNameForFile =
                     sanitizeFilePart(rawPatientName);
 
                 const fileName =
-                    patientCodeForFile
-                        ? `Laudo-${patientCodeForFile}-${patientNameForFile || 'PACIENTE'}.pdf`
+                    protocolForFile
+                        ? `Laudo-${protocolForFile}-${patientNameForFile || 'PACIENTE'}.pdf`
                         : `Laudo-${patientNameForFile || 'PACIENTE'}.pdf`;
 
                 if (returnBlob) {
@@ -4210,7 +4222,7 @@ const LaboratorioLaudos = () => {
             const element = laudoRef.current;
             element.classList.add('pdf-export-mode');
 
-            const protocolo = selectedExam.protocolo || 'sem_protocolo';
+            const protocolo = formatProtocolDisplay(selectedExam.protocolo, '') || selectedExam.attendance_id || selectedExam.id || 'sem_protocolo';
             const exame = selectedExam.exameCodigo || 'exame';
 
             const opt = {
@@ -4324,6 +4336,8 @@ const LaboratorioLaudos = () => {
 
         try {
             const zip = new JSZip();
+            const usedZipFileNames = new Set();
+            const includedEntries = [];
             let currentIndex = 0;
             let successCount = 0;
             
@@ -4447,19 +4461,26 @@ const LaboratorioLaudos = () => {
                         throw new Error('Falha na geração do arquivo PDF.');
                     }
 
-                    const sanitizeFilePart = (value) => String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-                    const patientCodeForFile = sanitizeFilePart(group.pacienteCode);
-                    const patientNameForFile = sanitizeFilePart(group.pacienteNome);
-                    const pdfFileName = patientCodeForFile ? `Laudo-${patientCodeForFile}-${patientNameForFile || 'PACIENTE'}.pdf` : `Laudo-${patientNameForFile || 'PACIENTE'}.pdf`;
+                    const pdfFileName = buildZipPdfFileName({
+                        protocolo: group.protocolo || releasedExams[0]?.protocolo || null,
+                        attendanceId: group.attendance_id || releasedExams[0]?.attendance_id || releasedExams[0]?.attendanceId || null,
+                        resultId: releasedExams[0]?.id ?? releasedExams[0]?.result_id ?? releasedExams[0]?.resultId ?? null,
+                        usedFileNames: usedZipFileNames,
+                        fallbackIndex: currentIndex
+                    });
+
+                    if (zip.file(pdfFileName)) {
+                        throw new Error(`Colisão inesperada de arquivo no ZIP: ${pdfFileName}`);
+                    }
 
                     zip.file(pdfFileName, blob);
-                    
-                    try {
-                        await handleActionSuccessBatch(releasedExams.map(ex => ex.id), 'DOWNLOAD', batchCategory);
-                        successCount++;
-                    } catch (e) {
-                        console.error('Erro ao atualizar status de download', e);
-                    }
+                    includedEntries.push({
+                        fileName: pdfFileName,
+                        examIds: releasedExams
+                            .map(ex => ex.id ?? ex.result_id ?? ex.resultId)
+                            .filter(Boolean)
+                    });
+                    successCount++;
                 } catch (error) {
                     console.error(`Erro ao processar laudo para o lote: ${group.protocolo}`, error);
                 }
@@ -4476,6 +4497,14 @@ const LaboratorioLaudos = () => {
                 setFeedbackMsg({ type: 'error', text: 'Arquivo ZIP final gerado com 0 bytes.' });
                 return;
             }
+
+            const verifiedExamIds = Array.from(
+                new Set(
+                    includedEntries
+                        .filter(entry => Boolean(zip.file(entry.fileName)))
+                        .flatMap(entry => entry.examIds)
+                )
+            );
             
             const sanitizeFileName = (name) => {
                 return String(name || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
@@ -4499,6 +4528,11 @@ const LaboratorioLaudos = () => {
             link.click();
             document.body.removeChild(link);
             URL.revokeObjectURL(link.href);
+
+            if (verifiedExamIds.length > 0) {
+                await handleActionSuccessBatch(verifiedExamIds, 'DOWNLOAD', batchCategory);
+            }
+
             setFeedbackMsg({ type: 'success', text: 'Download em lote concluído com sucesso.' });
             setSelectedBatchExams(new Set());
 
@@ -4587,7 +4621,7 @@ const LaboratorioLaudos = () => {
 
             {/* Filtros */}
             <div className={`lab-card lab-filters-card ${selectedExam ? 'compact' : ''}`}>
-                <div className="lab-filters-grid laudos-first-row-flex" style={{ display: 'grid', gridTemplateColumns: '145px minmax(230px, 1fr) 125px 215px 135px 110px', gap: '0.75rem', alignItems: 'end' }}>
+                <div className="lab-filters-grid laudos-first-row-flex laudos-filters-v2">
                     <div className="lab-filter-item lab-filter-group">
                         <label>Data</label>
                         <input 
@@ -4596,6 +4630,13 @@ const LaboratorioLaudos = () => {
                             onChange={(e) => setSearchFilters({...searchFilters, date: e.target.value})}
                             onKeyDown={handleFilterKeyDown}
                         />
+                    </div>
+                    <div className="lab-filter-item lab-filter-group">
+                        <label htmlFor="laudos-protocol-search">Protocolo</label>
+                        <input id="laudos-protocol-search" type="text" placeholder="2026-5513"
+                            value={searchFilters.protocol}
+                            onChange={(e) => setSearchFilters(prev => ({ ...prev, protocol: e.target.value }))}
+                            onKeyDown={handleFilterKeyDown} />
                     </div>
                     <div className="lab-filter-item lab-filter-group">
                         <label>Paciente</label>
@@ -4609,14 +4650,11 @@ const LaboratorioLaudos = () => {
                         />
                     </div>
                     <div className="lab-filter-item lab-filter-group">
-                        <label>CÓD. PACIENTE</label>
-                        <input 
-                            type="text" 
-                            placeholder="Ex.: 115003"
+                        <label htmlFor="laudos-patient-code-search">Cód. Paciente</label>
+                        <input id="laudos-patient-code-search" type="text" placeholder="Código"
                             value={searchFilters.patientCode}
-                            onChange={(e) => setSearchFilters({...searchFilters, patientCode: e.target.value})}
-                            onKeyDown={handleFilterKeyDown}
-                        />
+                            onChange={(e) => setSearchFilters(prev => ({ ...prev, patientCode: e.target.value }))}
+                            onKeyDown={handleFilterKeyDown} />
                     </div>
                     <div className="lab-filter-item lab-filter-group" style={{ margin: 0 }}>
                         <label>Status</label>
@@ -4763,10 +4801,10 @@ const LaboratorioLaudos = () => {
                 {/* Coluna Esquerda: Fila */}
                 <div className="lab-conf-sidebar">
                     <div className="lab-card lab-queue-card">
-                        <div className="lab-card-header">
-                            <h3 className="lab-card-title"><Clock size={18} /> Laudos Encontrados</h3>
-                            <span className="lab-badge lab-badge-primary">
-                                {groupedProtocols.length}{hasMore ? '+' : ''} atendimentos carregados
+                        <div className="lab-card-header laudos-queue-heading">
+                            <h3 className="lab-card-title"><Clock size={16} /> Laudos encontrados</h3>
+                            <span className="lab-badge lab-badge-primary" title="Atendimentos carregados">
+                                {groupedProtocols.length}{hasMore ? '+' : ''}
                             </span>
                         </div>
                         <div className="lab-queue-list">
@@ -4896,23 +4934,14 @@ const LaboratorioLaudos = () => {
                                                 style={{ marginTop: '2px', cursor: 'pointer' }}
                                             />
                                             <div style={{ flex: 1, minWidth: 0 }}>
-                                                <div className="lab-qi-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                                    <span style={{ fontSize: '14px', fontWeight: '600', color: '#1e293b' }}>Cód. {group.pacienteCode || 'N/I'}</span>
-                                                    <span style={{ fontSize: '13px', color: '#64748b' }}>Atend.: {group.dataAtendimento}</span>
+                                                <div className="laudos-queue-identification">
+                                                    <span className="laudos-queue-protocol" title={formatProtocolDisplay(group.protocolo, '---')}>Prot. {formatProtocolDisplay(group.protocolo, '---')}</span>
+                                                    <span className="laudos-queue-date" title="Data do atendimento">{group.dataAtendimento}</span>
                                                 </div>
-                                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginTop: '5px', gap: '8px' }}>
-                                                    <div style={{ fontSize: '14.5px', fontWeight: '600', color: '#0f172a', lineHeight: '1.2', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', wordBreak: 'break-word', minWidth: '0' }}>
-                                                        {group.pacienteNome}
-                                                    </div>
-                                                    {(() => {
-                                                        const totalExamsCount = Math.max(group.totalExams || 0, group.exams.length);
-                                                        const liberadosCount = group.exams.filter(e => e.status === 'LIBERADO').length || group.exams.length;
-                                                        return (
-                                                            <span style={{ fontSize: '12px', color: '#64748b', whiteSpace: 'nowrap', paddingTop: '1px', flexShrink: 0 }}>
-                                                                {liberadosCount} {liberadosCount === 1 ? 'liberado' : 'liberados'} • {totalExamsCount} total
-                                                            </span>
-                                                        );
-                                                    })()}
+                                                <div className="laudos-queue-name" title={group.pacienteNome}>{group.pacienteNome}</div>
+                                                <div className="laudos-queue-meta">
+                                                    <span>Cód. Paciente: {group.pacienteCode || 'N/I'}</span>
+                                                    <span>{group.exams.filter(e => e.status === 'LIBERADO').length} lib. • {Math.max(group.totalExams || 0, group.exams.length)} total</span>
                                                 </div>
                                                 {(() => {
                                                     const totalExams = group.exams.length;
