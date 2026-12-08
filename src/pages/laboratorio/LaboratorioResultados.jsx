@@ -4,7 +4,7 @@ import { useLocation, Navigate } from 'react-router-dom';
 import { formatCpf } from '../../utils/formatters';
 import { 
     TriangleAlert, Search, CheckCircle2, Clock, ChevronLeft, ChevronRight, Save, Activity, User, FileText,
-    History, AlertCircle, Info, Loader2, RotateCcw, Layers, Pencil, ChevronDown
+    History, AlertCircle, Info, Loader2, RotateCcw, Layers, Pencil, ChevronDown, X
 } from 'lucide-react';
 import './LaboratorioResultados.css';
 import { laboratorioResultadosService } from '../../services/api/laboratorioResultados.service';
@@ -16,7 +16,8 @@ import {
     normalizeLabNumericInput, isLabValueEmpty, HEMO_INTEGER_COUNT_CODES, normalizeIntegerCountInput, 
     formatLabValue, resolveHemoReference, parseHemoNumber, formatHemoResultValue, expandRcText, 
     isHemoMorphologyParameter, isEritrogramaParameter, formatEritrogramaDecimal,
-    isCalculatedParameter, parseBilNumber, applyHemoCalculations, applyBilCalculations, applyExamCalculations 
+    isCalculatedParameter, parseBilNumber, applyHemoCalculations, applyBilCalculations, applyExamCalculations,
+    formatProtocolDisplay, parseOperationalReference
 } from '../../utils/laboratorioHelpers';
 import {
     isUriExam,
@@ -317,12 +318,22 @@ const LaboratorioResultados = () => {
     const shouldScrollToTopRef = useRef(false);
     const examTopRef = useRef(null);
 
+    const [isEditingProtocol, setIsEditingProtocol] = useState(false);
+    const [directProtocolValue, setDirectProtocolValue] = useState('');
+    const directProtocolRef = useRef(null);
+
     const [isEditingPatientCode, setIsEditingPatientCode] = useState(false);
     const [directPatientCodeValue, setDirectPatientCodeValue] = useState('');
     const directPatientCodeRef = useRef(null);
 
+    const [disambiguationOptions, setDisambiguationOptions] = useState(null);
+    const [navigatingDirection, setNavigatingDirection] = useState(null); // 'prev' | 'next' | null
+    const [isTransitioningAttendance, setIsTransitioningAttendance] = useState(false);
+    const navigatingLockRef = useRef(false);
+    const initialSearchDoneRef = useRef(false);
+
     const location = useLocation();
-    const { authUser, tenantLink, isSuperAdmin } = useAuth();
+    const { authUser, tenantLink, isSuperAdmin, loading: authLoading } = useAuth();
     const currentUserRole = isSuperAdmin ? 'SUPERADMIN' : String(tenantLink?.role || tenantLink?.profile || '').trim().toUpperCase();
     const canReopenReleasedResult = [
         'SUPERADMIN', 'ADMIN', 'GESTOR', 'ADMINISTRADOR', 'RECEPCAO', 'TECNICO', 'BANCADA', 'OPERADOR'
@@ -330,6 +341,9 @@ const LaboratorioResultados = () => {
     
     const [searchFilters, setSearchFilters] = useState({
         date: location.state?.attendanceDate || '',
+        protocol: location.state?.protocolNumber
+            ? formatProtocolDisplay(location.state.protocolNumber, location.state.protocolNumber)
+            : '',
         patient: '',
         patient_code: '',
         status: 'Em digitação',
@@ -387,13 +401,11 @@ const LaboratorioResultados = () => {
     const isReadOnly = !canEditResult;
 
     useEffect(() => {
-        if (location.state?.protocolNumber) {
-            handleSearch(location.state.attendanceDate, location.state.protocolNumber);
-        } else {
-            handleSearch();
-        }
+        if (authLoading || initialSearchDoneRef.current) return;
+        initialSearchDoneRef.current = true;
+        handleSearch();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
+    }, [authLoading]);
 
     const handleFilterKeyDown = (event) => {
         if (event.key === 'Enter') {
@@ -417,6 +429,7 @@ const LaboratorioResultados = () => {
 
             const filtros = {
                 dataInicial: finalDate,
+                protocolo: activeFilters.protocol ? activeFilters.protocol.trim() : undefined,
                 paciente: activeFilters.patient,
                 patient_code: activeFilters.patient_code ? activeFilters.patient_code.trim() : undefined,
                 status: activeFilters.status,
@@ -486,6 +499,7 @@ const LaboratorioResultados = () => {
 
             const filtros = activeSearchFiltersRef.current || {
                 dataInicial: searchFilters.date,
+                protocolo: searchFilters.protocol ? searchFilters.protocol.trim() : undefined,
                 paciente: searchFilters.patient,
                 patient_code: searchFilters.patient_code ? searchFilters.patient_code.trim() : undefined,
                 status: searchFilters.status,
@@ -553,104 +567,45 @@ const LaboratorioResultados = () => {
     }, [loadingSearch, loadingMore, hasMore, loadMoreError, searchResults, nextCursor]);
 
     const handleSelectAttendance = async (att) => {
+        if (!att) return;
         lastFocusedExamRef.current = null;
+        setIsTransitioningAttendance(true);
+        setAttendances([]);
+        setSelectedExamId(null);
+        setFormValues({});
+        setInitialFormValues({});
+        setGeneralObservation('');
+        setInitialGeneralObservation('');
         setSelectedAttendance(att);
-        
-        const hadSpecificPatientFilter = Boolean(
-            (searchFilters.patient && searchFilters.patient.trim()) ||
-            (searchFilters.patient_code && searchFilters.patient_code.trim())
-        );
-
-        // Limpa somente Código do paciente e Paciente
-        setSearchFilters(prev => ({
-            ...prev,
-            patient: '',
-            patient_code: ''
-        }));
-
-        const loadDadosPromise = carregarDados(att.protocol_number);
-
-        if (hadSpecificPatientFilter) {
-            const expandedCategory = activeCategoryRef.current;
-            const expandedSearchReqId = searchRequestIdRef.current;
-            try {
-                const filtrosAmpliados = {
-                    dataInicial: searchFilters.date,
-                    paciente: '',
-                    patient_code: undefined,
-                    status: searchFilters.status,
-                    attendance_origin: searchFilters.attendance_origin,
-                    categoria: expandedCategory,
-                    tenantId: currentTenantId || null
-                };
-
-                // Removemos o selectedAttendance temporariamente para mostrar o loading caso demore
-                let currentCursor = 0;
-                let found = false;
-                let accumulatedItems = [];
-                let hasMoreItems = true;
-                let pagesLoaded = 0;
-                
-                // Busca até 4 páginas de 50 itens (200 itens) para tentar achar a posição natural do paciente
-                while (!found && hasMoreItems && pagesLoaded < 4) {
-                    const res = await laboratorioResultadosService.buscarAtendimentosProgressivos({
-                        filtros: filtrosAmpliados,
-                        cursor: currentCursor,
-                        limit: 50
-                    });
-
-                    if (expandedCategory !== activeCategoryRef.current || expandedSearchReqId !== searchRequestIdRef.current) {
-                        return;
-                    }
-
-                    if (res?.items && res.items.length > 0) {
-                        accumulatedItems = [...accumulatedItems, ...res.items];
-                        currentCursor = res.nextCursor || 0;
-                        hasMoreItems = !!res.hasMore;
-                        if (res.items.find(a => a.id === att.id)) {
-                            found = true;
-                        }
-                    } else {
-                        hasMoreItems = false;
-                    }
-                    pagesLoaded++;
-                }
-
-                if (expandedCategory !== activeCategoryRef.current || expandedSearchReqId !== searchRequestIdRef.current) {
-                    return;
-                }
-
-                if (found) {
-                    setSearchResults(accumulatedItems);
-                    setNextCursor(currentCursor);
-                    setHasMore(hasMoreItems);
-                    const foundInExpanded = accumulatedItems.find(a => a.id === att.id);
-                    setSelectedAttendance(foundInExpanded || att);
-                } else {
-                    // Se o paciente estiver muito longe na fila (mais de 200 registros de distância)
-                    // ou não corresponder mais aos filtros (ex: data diferente),
-                    // isolamos ele na fila para evitar navegação inconsistente.
-                    setSearchResults([att]);
-                    setSelectedAttendance(att);
-                }
-            } catch (err) {
-                console.error('[LaboratorioResultados] Erro ao carregar fila ampliada:', err);
-            }
-        }
-
-        await loadDadosPromise;
+        await carregarDados({
+            attendanceId: att.id,
+            tenantId: att.tenant_id || currentTenantId || null,
+            protocolNumber: att.protocol_number
+        });
     };
 
-    const carregarDados = async (protocol, currentSelectedId = selectedExamId, targetExamCode = null) => {
+    const carregarDados = async (targetRef, currentSelectedId = selectedExamId, targetExamCode = null) => {
         const requestId = ++detailRequestIdRef.current;
         const targetCategory = activeCategoryRef.current;
         try {
             setLoading(true);
-            const protocolToSearch = protocol || selectedAttendance?.protocol_number || currentAttendance?.protocol_number;
-            if (!protocolToSearch) {
+            const isObjRef = targetRef !== null && typeof targetRef === 'object';
+            const resolvedAttendanceId = isObjRef
+                ? (targetRef.attendanceId || targetRef.id || null)
+                : (selectedAttendance?.id || currentAttendance?.id || null);
+            const resolvedTenantId = isObjRef
+                ? (targetRef.tenantId || targetRef.tenant_id || currentTenantId || null)
+                : (selectedAttendance?.tenant_id || currentAttendance?.tenant_id || currentTenantId || null);
+            const protocolToSearch = isObjRef
+                ? (targetRef.protocolNumber || targetRef.protocol_number || null)
+                : (targetRef || selectedAttendance?.protocol_number || currentAttendance?.protocol_number || null);
+
+            if (!resolvedAttendanceId && !protocolToSearch) {
                 return [];
             }
             const data = await laboratorioResultadosService.getResultadosPendentes(protocolToSearch, {
+                attendanceId: resolvedAttendanceId,
+                tenantId: resolvedTenantId,
                 categoria: targetCategory
             });
 
@@ -659,6 +614,9 @@ const LaboratorioResultados = () => {
             }
 
             setAttendances(data);
+            if (data.length > 0) {
+                setSelectedAttendance(prev => (prev ? { ...prev, ...data[0] } : data[0]));
+            }
             
             // Se já tem um selecionado e ele existe, mantém. Se não, aplica ordenação e pega o primeiro pendente.
             if (data.length > 0 && data[0].resultados && data[0].resultados.length > 0) {
@@ -706,9 +664,15 @@ const LaboratorioResultados = () => {
         } catch (error) {
             if (requestId !== detailRequestIdRef.current) return [];
             console.error("Erro ao buscar exames", error);
+            setFeedbackMsg({ type: 'error', text: 'Não foi possível carregar os dados do atendimento.' });
+            setTimeout(() => setFeedbackMsg(null), 3500);
+            setSelectedAttendance(prev => (attendances.length === 0 ? null : prev));
         } finally {
             if (requestId === detailRequestIdRef.current) {
                 setLoading(false);
+                setIsTransitioningAttendance(false);
+                setNavigatingDirection(null);
+                navigatingLockRef.current = false;
             }
         }
     };
@@ -832,47 +796,94 @@ const LaboratorioResultados = () => {
     };
 
     const executePatientNavigation = async (targetAttendance, targetExamCode) => {
+        if (!targetAttendance) return;
         lastFocusedExamRef.current = null;
+        // Limpa imediatamente os dados clínicos do atendimento anterior para não exibi-los sob o protocolo de destino
+        setIsTransitioningAttendance(true);
+        setAttendances([]);
+        setSelectedExamId(null);
+        setFormValues({});
+        setInitialFormValues({});
+        setGeneralObservation('');
+        setInitialGeneralObservation('');
+        setSelectedAnalyzer(null);
+        setIsAnalyzerChanged(false);
         setSelectedAttendance(targetAttendance);
         shouldScrollToTopRef.current = true;
-        await carregarDados(targetAttendance.protocol_number, null, targetExamCode);
+        await carregarDados(
+            {
+                attendanceId: targetAttendance.id || targetAttendance.attendance_id || null,
+                tenantId: targetAttendance.tenant_id || currentTenantId || null,
+                protocolNumber: targetAttendance.protocol_number || null
+            },
+            null,
+            targetExamCode
+        );
     };
 
     const handleNavigatePatient = async (direction) => {
-        if (!selectedAttendance || loading || saving) return;
+        const currentAttendanceId = currentAttendance?.id || selectedAttendance?.id;
+        if (!selectedAttendance || !currentAttendanceId || navigatingLockRef.current || loading || saving) return;
+
+        navigatingLockRef.current = true;
+        setNavigatingDirection(direction);
+
         const targetCategory = activeCategoryRef.current;
+        const effectiveTenantId = currentAttendance?.tenant_id || selectedAttendance?.tenant_id || currentTenantId || null;
         const requestId = ++detailRequestIdRef.current;
         
         try {
-            setLoading(true);
-            const currentPatientCode = currentAttendance?.pacienteCodigo || selectedAttendance?.pacienteCodigo;
-            const vizinho = await laboratorioResultadosService.getVizinhoAttendance(currentPatientCode, direction, {
+            const vizinho = await laboratorioResultadosService.getVizinhoAttendance(currentAttendanceId, direction, {
                 categoria: targetCategory,
-                tenantId: currentTenantId || null
+                tenantId: effectiveTenantId
             });
 
             if (requestId !== detailRequestIdRef.current || targetCategory !== activeCategoryRef.current) {
                 return;
             }
 
-            if (!vizinho) {
-                setFeedbackMsg({ type: 'info', text: direction === 'prev' ? 'Não há paciente anterior na sequência desta categoria.' : 'Fim da sequência de pacientes desta categoria.' });
+            if (!vizinho || !vizinho.attendance_id) {
+                setFeedbackMsg({
+                    type: 'info',
+                    text: direction === 'prev'
+                        ? 'Não há protocolo anterior na sequência desta categoria.'
+                        : 'Fim da sequência de protocolos desta categoria.'
+                });
                 setTimeout(() => setFeedbackMsg(null), 3000);
-                setLoading(false);
+                setNavigatingDirection(null);
+                navigatingLockRef.current = false;
                 return;
             }
+
+            const targetAtt = {
+                id: vizinho.attendance_id,
+                tenant_id: effectiveTenantId,
+                protocol_number: vizinho.protocol_number
+            };
 
             if (checkUnsavedChanges()) {
-                setPendingNavigation({ type: 'patient_global', direction, targetProtocol: vizinho.protocol_number, targetExamCode: selectedResult?.exameCodigo });
+                setPendingNavigation({
+                    type: 'patient_global',
+                    direction,
+                    targetAttendance: targetAtt,
+                    targetProtocol: vizinho.protocol_number,
+                    targetExamCode: selectedResult?.exameCodigo
+                });
                 setShowUnsavedModal(true);
-                setLoading(false);
+                setNavigatingDirection(null);
+                navigatingLockRef.current = false;
                 return;
             }
 
-            executePatientNavigation({ protocol_number: vizinho.protocol_number }, selectedResult?.exameCodigo);
+            await executePatientNavigation(targetAtt, selectedResult?.exameCodigo);
         } catch (error) {
-            console.error('Erro ao navegar:', error);
+            console.error('Erro ao navegar por protocolo:', error);
             if (requestId === detailRequestIdRef.current) {
+                setFeedbackMsg({ type: 'error', text: 'Não foi possível consultar o protocolo adjacente.' });
+                setTimeout(() => setFeedbackMsg(null), 3500);
+                setNavigatingDirection(null);
+                setIsTransitioningAttendance(false);
+                navigatingLockRef.current = false;
                 setLoading(false);
             }
         }
@@ -882,6 +893,9 @@ const LaboratorioResultados = () => {
         activeCategoryRef.current = targetCategory;
         setActiveCategory(targetCategory);
         detailRequestIdRef.current += 1;
+        navigatingLockRef.current = false;
+        setNavigatingDirection(null);
+        setIsTransitioningAttendance(false);
         lastFocusedExamRef.current = null;
         setSelectedAttendance(null);
         setAttendances([]);
@@ -895,7 +909,9 @@ const LaboratorioResultados = () => {
         setFeedbackMsg(null);
         setSaveStatus('idle');
         setIsEditingOrigin(false);
+        setIsEditingProtocol(false);
         setIsEditingPatientCode(false);
+        setDisambiguationOptions(null);
         setSearchResults(null);
         setNextCursor(0);
         setHasMore(false);
@@ -953,7 +969,10 @@ const LaboratorioResultados = () => {
         } else if (pendingNavigation?.type === 'patient') {
             executePatientNavigation(pendingNavigation.targetAttendance, pendingNavigation.targetExamCode);
         } else if (pendingNavigation?.type === 'patient_global') {
-            executePatientNavigation({ protocol_number: pendingNavigation.targetProtocol }, pendingNavigation.targetExamCode);
+            executePatientNavigation(
+                pendingNavigation.targetAttendance || { protocol_number: pendingNavigation.targetProtocol },
+                pendingNavigation.targetExamCode
+            );
         } else if (pendingNavigation) {
             selecionarExame(pendingNavigation);
         }
@@ -1009,6 +1028,110 @@ const LaboratorioResultados = () => {
         }
     };
 
+    const openResolvedAttendanceWithCheck = (att) => {
+        if (!att) return;
+        setDisambiguationOptions(null);
+        setIsEditingProtocol(false);
+        setIsEditingPatientCode(false);
+
+        const targetAtt = {
+            id: att.id,
+            tenant_id: att.tenant_id || currentTenantId || null,
+            protocol_number: att.protocol_number
+        };
+
+        if (checkUnsavedChanges()) {
+            setPendingNavigation({
+                type: 'patient_global',
+                targetAttendance: targetAtt,
+                targetProtocol: att.protocol_number,
+                targetExamCode: selectedResult?.exameCodigo
+            });
+            setShowUnsavedModal(true);
+            return;
+        }
+
+        executePatientNavigation(targetAtt, selectedResult?.exameCodigo);
+    };
+
+    const handleDirectProtocolSubmit = async () => {
+        if (!directProtocolValue || !directProtocolValue.trim()) {
+            setIsEditingProtocol(false);
+            return;
+        }
+
+        const rawTerm = directProtocolValue.trim();
+        const parsed = parseOperationalReference(rawTerm);
+        if (parsed.kind === 'EMPTY') {
+            setIsEditingProtocol(false);
+            return;
+        }
+        if (parsed.kind === 'OTHER') {
+            setFeedbackMsg({
+                type: 'error',
+                text: 'Formato de protocolo inválido. Informe 2026-5513, LAB-2026-5513 ou 5513.'
+            });
+            setTimeout(() => setFeedbackMsg(null), 4000);
+            if (directProtocolRef.current) {
+                directProtocolRef.current.focus();
+                directProtocolRef.current.select();
+            }
+            return;
+        }
+
+        const targetCategory = activeCategoryRef.current;
+        const effectiveTenantId = currentAttendance?.tenant_id || selectedAttendance?.tenant_id || currentTenantId || null;
+        const requestId = ++detailRequestIdRef.current;
+
+        try {
+            setLoading(true);
+            const result = await laboratorioResultadosService.buscarAtendimentosProgressivos({
+                filtros: {
+                    protocolo: rawTerm,
+                    status: 'Todos',
+                    categoria: targetCategory,
+                    tenantId: effectiveTenantId
+                },
+                cursor: 0,
+                limit: 25
+            });
+
+            if (requestId !== detailRequestIdRef.current || targetCategory !== activeCategoryRef.current) {
+                return;
+            }
+
+            const matches = result?.items || [];
+            if (matches.length === 1) {
+                setLoading(false);
+                openResolvedAttendanceWithCheck(matches[0]);
+            } else if (matches.length > 1) {
+                setIsEditingProtocol(false);
+                setLoading(false);
+                setDisambiguationOptions({
+                    title: 'Selecione o protocolo desejado',
+                    subtitle: `Foram encontrados ${matches.length} atendimentos correspondentes a "${rawTerm}" nesta categoria:`,
+                    items: matches
+                });
+            } else {
+                const categoryLabel = targetCategory === LAB_EXAM_CATEGORIES.CITOLOGIA ? 'Citologia' : 'Exames gerais';
+                setFeedbackMsg({ type: 'error', text: `Protocolo não encontrado ou sem exames de ${categoryLabel}.` });
+                setTimeout(() => setFeedbackMsg(null), 3500);
+                setLoading(false);
+                if (directProtocolRef.current) {
+                    directProtocolRef.current.focus();
+                    directProtocolRef.current.select();
+                }
+            }
+        } catch (error) {
+            console.error('Erro ao buscar protocolo direto:', error);
+            if (requestId === detailRequestIdRef.current) {
+                setFeedbackMsg({ type: 'error', text: 'Erro ao buscar protocolo.' });
+                setTimeout(() => setFeedbackMsg(null), 3000);
+                setLoading(false);
+            }
+        }
+    };
+
     const handleDirectPatientCodeSubmit = async () => {
         if (!directPatientCodeValue || !directPatientCodeValue.trim()) {
             setIsEditingPatientCode(false);
@@ -1017,6 +1140,7 @@ const LaboratorioResultados = () => {
 
         const code = directPatientCodeValue.trim();
         const targetCategory = activeCategoryRef.current;
+        const effectiveTenantId = currentAttendance?.tenant_id || selectedAttendance?.tenant_id || currentTenantId || null;
         const requestId = ++detailRequestIdRef.current;
 
         try {
@@ -1026,29 +1150,28 @@ const LaboratorioResultados = () => {
                     patient_code: code,
                     status: 'Todos',
                     categoria: targetCategory,
-                    tenantId: currentTenantId || null
+                    tenantId: effectiveTenantId
                 },
                 cursor: 0,
-                limit: 1
+                limit: 25
             });
 
             if (requestId !== detailRequestIdRef.current || targetCategory !== activeCategoryRef.current) {
                 return;
             }
 
-            if (result && result.items && result.items.length > 0) {
-                const att = result.items[0];
-                
-                if (checkUnsavedChanges()) {
-                    setPendingNavigation({ type: 'patient_global', targetProtocol: att.protocol_number, targetExamCode: selectedResult?.exameCodigo });
-                    setShowUnsavedModal(true);
-                    setLoading(false);
-                    setIsEditingPatientCode(false);
-                    return;
-                }
-
-                executePatientNavigation({ protocol_number: att.protocol_number }, selectedResult?.exameCodigo);
+            const matches = result?.items || [];
+            if (matches.length === 1) {
+                setLoading(false);
+                openResolvedAttendanceWithCheck(matches[0]);
+            } else if (matches.length > 1) {
                 setIsEditingPatientCode(false);
+                setLoading(false);
+                setDisambiguationOptions({
+                    title: 'Selecione o atendimento do paciente',
+                    subtitle: `O código de paciente "${code}" possui ${matches.length} atendimentos nesta categoria. Escolha o protocolo:`,
+                    items: matches
+                });
             } else {
                 const categoryLabel = targetCategory === LAB_EXAM_CATEGORIES.CITOLOGIA ? 'Citologia' : 'Exames gerais';
                 setFeedbackMsg({ type: 'error', text: `Paciente não encontrado ou sem exames de ${categoryLabel}.` });
@@ -1134,6 +1257,11 @@ const LaboratorioResultados = () => {
 
     useEffect(() => {
         const handleKeyDown = (e) => {
+            if (e.key === 'Escape' && disambiguationOptions) {
+                setDisambiguationOptions(null);
+                return;
+            }
+
             if (e.key === 'Escape' && showReopenModal && !reopeningResult) {
                 setShowReopenModal(false);
                 return;
@@ -1145,7 +1273,7 @@ const LaboratorioResultados = () => {
             }
 
             if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-                if (showUnsavedModal) return;
+                if (showUnsavedModal || disambiguationOptions || showReopenModal || showGerenciarExamesModal) return;
 
                 // Proteção durante a digitação: não navegar se o foco estiver em elementos editáveis
                 const target = e.target;
@@ -1172,7 +1300,7 @@ const LaboratorioResultados = () => {
         };
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [showUnsavedModal, showReopenModal, reopeningResult, selectedAttendance, searchResults, loading, saving, formValues, initialFormValues, selectedResult]);
+    }, [showUnsavedModal, disambiguationOptions, showReopenModal, showGerenciarExamesModal, reopeningResult, selectedAttendance, searchResults, loading, saving, formValues, initialFormValues, selectedResult]);
 
     const handleTooltipEnter = (e, paramName, applicableRefText, allRefText) => {
         if (tooltipTimeoutRef.current) clearTimeout(tooltipTimeoutRef.current);
@@ -1260,7 +1388,11 @@ const LaboratorioResultados = () => {
             setShowReopenModal(false);
 
             await carregarDados(
-                selectedAttendance?.protocol_number || currentAttendance?.protocol_number,
+                {
+                    attendanceId: currentAttendance?.id || selectedAttendance?.id || null,
+                    tenantId: currentAttendance?.tenant_id || selectedAttendance?.tenant_id || currentTenantId || null,
+                    protocolNumber: selectedAttendance?.protocol_number || currentAttendance?.protocol_number || null
+                },
                 selectedResult.id
             );
 
@@ -1481,8 +1613,14 @@ const LaboratorioResultados = () => {
                 saveCachedAnalyzer(currentTenantId || selectedResult?.tenant_id, authUser?.id, analyzerToRemember);
             }
             
-            const protocolToReload = selectedAttendance?.protocol_number || currentAttendance?.protocol_number;
-            const updatedData = await carregarDados(protocolToReload, selectedExamId);
+            const updatedData = await carregarDados(
+                {
+                    attendanceId: currentAttendance?.id || selectedAttendance?.id || null,
+                    tenantId: currentAttendance?.tenant_id || selectedAttendance?.tenant_id || currentTenantId || null,
+                    protocolNumber: selectedAttendance?.protocol_number || currentAttendance?.protocol_number || null
+                },
+                selectedExamId
+            );
             
             setSaveStatus('success');
             setIsAnalyzerChanged(false);
@@ -1541,21 +1679,25 @@ const LaboratorioResultados = () => {
                     goToNextExam({ skipUnsavedCheck: true });
                 }
             } else {
-                const currentPatientCode = currentAttendance?.pacienteCodigo || selectedAttendance?.pacienteCodigo;
+                const currentAttendanceId = currentAttendance?.id || selectedAttendance?.id;
+                const effectiveTenantId = currentAttendance?.tenant_id || selectedAttendance?.tenant_id || currentTenantId || null;
                 let vizinho = null;
-                try {
-                    vizinho = await laboratorioResultadosService.getVizinhoAttendance(currentPatientCode, 'next', {
-                        categoria: activeCategoryRef.current,
-                        tenantId: currentTenantId || null
-                    });
-                } catch (error) {
-                    console.error('[LaboratorioResultados] Erro ao buscar próximo paciente após salvar:', error);
+                if (currentAttendanceId) {
+                    try {
+                        vizinho = await laboratorioResultadosService.getVizinhoAttendance(currentAttendanceId, 'next', {
+                            categoria: activeCategoryRef.current,
+                            tenantId: effectiveTenantId
+                        });
+                    } catch (error) {
+                        console.error('[LaboratorioResultados] Erro ao buscar próximo protocolo após salvar:', error);
+                    }
                 }
 
                 const baseMsg = wasDigitado ? 'Alterações salvas com sucesso.' : 'Resultado salvo com sucesso.';
 
-                if (vizinho) {
-                    setFeedbackMsg({ type: 'success', text: `${baseMsg} Abrindo próximo paciente...` });
+                if (vizinho && vizinho.attendance_id) {
+                    const displayNextProto = formatProtocolDisplay(vizinho.protocol_number);
+                    setFeedbackMsg({ type: 'success', text: `${baseMsg} Abrindo próximo protocolo (${displayNextProto})...` });
                     
                     const shouldRemoveFromView = searchFilters.status === 'Em digitação';
                     if (shouldRemoveFromView) {
@@ -1563,9 +1705,16 @@ const LaboratorioResultados = () => {
                     }
                     
                     shouldScrollToTopRef.current = true;
-                    executePatientNavigation({ protocol_number: vizinho.protocol_number }, null);
+                    executePatientNavigation(
+                        {
+                            id: vizinho.attendance_id,
+                            tenant_id: effectiveTenantId,
+                            protocol_number: vizinho.protocol_number
+                        },
+                        null
+                    );
                 } else {
-                    setFeedbackMsg({ type: 'success', text: `${baseMsg} Fim da sequência de pacientes.` });
+                    setFeedbackMsg({ type: 'success', text: `${baseMsg} Fim da sequência de protocolos.` });
                     shouldScrollToTopRef.current = true;
                 }
             }
@@ -1860,18 +2009,29 @@ const LaboratorioResultados = () => {
             {/* Filtros */}
             {!selectedAttendance && (
                 <div className={`lab-filters-card ${selectedAttendance ? 'compact' : ''}`}>
-                <div className="lab-filters-grid" style={{ gridTemplateColumns: '130px 145px minmax(200px, 1fr) 160px 160px 120px' }}>
+                <div className="lab-filters-grid">
                     <div className="lab-filter-group">
                         <label>Data Inicial</label>
                         <input type="date" className="lab-input" value={searchFilters.date} onChange={(e) => setSearchFilters({...searchFilters, date: e.target.value})} onKeyDown={handleFilterKeyDown} />
                     </div>
                     <div className="lab-filter-group">
-                        <label>CÓD. PACIENTE</label>
-                        <input type="text" className="lab-input" placeholder="Ex.: 115003" value={searchFilters.patient_code} onChange={(e) => setSearchFilters({...searchFilters, patient_code: e.target.value})} onKeyDown={handleFilterKeyDown} />
+                        <label>Protocolo</label>
+                        <input
+                            type="text"
+                            className="lab-input"
+                            placeholder="Ex.: 2026-5513"
+                            value={searchFilters.protocol}
+                            onChange={(e) => setSearchFilters({...searchFilters, protocol: e.target.value})}
+                            onKeyDown={handleFilterKeyDown}
+                        />
                     </div>
                     <div className="lab-filter-group">
                         <label>Paciente</label>
                         <input type="text" className="lab-input" placeholder="Nome do paciente..." value={searchFilters.patient} onChange={(e) => setSearchFilters({...searchFilters, patient: e.target.value})} onKeyDown={handleFilterKeyDown} />
+                    </div>
+                    <div className="lab-filter-group">
+                        <label>Cód. Paciente</label>
+                        <input type="text" className="lab-input" placeholder="Cód. legado" value={searchFilters.patient_code} onChange={(e) => setSearchFilters({...searchFilters, patient_code: e.target.value})} onKeyDown={handleFilterKeyDown} />
                     </div>
                     <div className="lab-filter-group">
                         <label>Status</label>
@@ -1955,17 +2115,27 @@ const LaboratorioResultados = () => {
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
                             {searchResults.map(att => {
                                 const visuals = ATTENDANCE_STATUS_VISUALS[att.statusGeral] || ATTENDANCE_STATUS_VISUALS['Sem exames'];
+                                const displayProto = formatProtocolDisplay(att.protocol_number);
                                 return (
                                 <div key={att.id} className="lab-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', padding: '1rem 1.25rem', borderLeft: `3px solid ${visuals.border}` }}>
-                                    <div style={{ display: 'grid', gridTemplateColumns: att.attendance_date ? 'minmax(0, 1fr) auto auto auto' : 'minmax(0, 1fr) auto auto', gap: '1rem', alignItems: 'center' }}>
-                                        <strong title={att.pacienteNome} style={{ fontSize: '1.15rem', color: '#0f172a', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{att.pacienteNome}</strong>
-                                        <span style={{ fontSize: '0.8rem', color: '#475569', background: '#f1f5f9', padding: '0.2rem 0.6rem', borderRadius: '20px', fontWeight: '600', border: '1px solid #e2e8f0', whiteSpace: 'nowrap' }}>Cód. Paciente: {att.pacienteCodigo}</span>
-                                        {att.attendance_date && (
-                                            <span style={{ fontSize: '0.8rem', color: '#475569', background: '#f1f5f9', padding: '0.2rem 0.6rem', borderRadius: '20px', fontWeight: '600', border: '1px solid #e2e8f0', whiteSpace: 'nowrap' }}>Data: {att.attendance_date.split('-').reverse().join('/')}</span>
-                                        )}
-                                        <button className="lab-btn lab-btn-primary" onClick={() => handleSelectAttendance(att)} style={{ whiteSpace: 'nowrap' }}>
-                                            <Activity size={16} /> Abrir Atendimento
-                                        </button>
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: '1rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                                        <strong title={att.pacienteNome} style={{ fontSize: '1.15rem', color: '#0f172a', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', flex: '1 1 220px', minWidth: 0 }}>{att.pacienteNome}</strong>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                                            <span style={{ fontSize: '0.82rem', color: '#1d4ed8', background: '#eff6ff', padding: '0.2rem 0.65rem', borderRadius: '20px', fontWeight: '700', border: '1px solid #bfdbfe', whiteSpace: 'nowrap' }}>
+                                                Protocolo: {displayProto}
+                                            </span>
+                                            <span style={{ fontSize: '0.78rem', color: '#64748b', background: '#f8fafc', padding: '0.2rem 0.6rem', borderRadius: '20px', fontWeight: '500', border: '1px solid #e2e8f0', whiteSpace: 'nowrap' }}>
+                                                Cód. Paciente: {att.pacienteCodigo || '---'}
+                                            </span>
+                                            {att.attendance_date && (
+                                                <span style={{ fontSize: '0.8rem', color: '#475569', background: '#f1f5f9', padding: '0.2rem 0.6rem', borderRadius: '20px', fontWeight: '600', border: '1px solid #e2e8f0', whiteSpace: 'nowrap' }}>
+                                                    Data: {att.attendance_date.split('-').reverse().join('/')}
+                                                </span>
+                                            )}
+                                            <button className="lab-btn lab-btn-primary" onClick={() => handleSelectAttendance(att)} style={{ whiteSpace: 'nowrap' }}>
+                                                <Activity size={16} /> Abrir Atendimento
+                                            </button>
+                                        </div>
                                     </div>
                                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1.1rem', fontSize: '0.82rem', color: '#64748b' }}>
                                         <span style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}><User size={14} /> Idade: <strong style={{ color: '#334155', fontWeight: 500 }}>{att.pacienteIdade}</strong></span>
@@ -2020,8 +2190,103 @@ const LaboratorioResultados = () => {
                 </div>
             )}
 
-            {/* Tela de Digitação e Resumo (Sempre condicionado a um atendimento selecionado) */}
-            {selectedAttendance && attendances.length > 0 && (
+            {/* Estado de transição/carregamento do atendimento de destino (sem expor dados do atendimento anterior) */}
+            {selectedAttendance && (isTransitioningAttendance || (loading && attendances.length === 0)) && (
+                <div style={{ marginTop: '0.25rem' }}>
+                    <div className="lab-card lab-patient-summary" style={{ marginBottom: '1rem', padding: '0.5rem 1.25rem', background: '#fff', border: '1px solid #e2e8f0', borderRadius: '12px', boxShadow: '0 1px 2px rgba(0,0,0,0.02)' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem', paddingBottom: '0.4rem', borderBottom: '1px solid #f1f5f9' }}>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    detailRequestIdRef.current += 1;
+                                    navigatingLockRef.current = false;
+                                    setNavigatingDirection(null);
+                                    setIsTransitioningAttendance(false);
+                                    setLoading(false);
+                                    setSelectedAttendance(null);
+                                    setAttendances([]);
+                                }}
+                                style={{ display: 'flex', alignItems: 'center', gap: '0.25rem', border: 'none', background: 'transparent', color: '#64748b', fontWeight: 600, fontSize: '0.85rem', cursor: 'pointer', padding: 0 }}
+                            >
+                                <ChevronLeft size={16} /> Voltar para busca
+                            </button>
+
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                                <span style={{ fontSize: '0.8rem', color: '#2563eb', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                                    <Loader2 size={14} className="animate-spin" />
+                                    Carregando protocolo...
+                                </span>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
+                                    <button
+                                        type="button"
+                                        className="lab-btn"
+                                        style={{
+                                            padding: '0.4rem',
+                                            border: navigatingDirection === 'prev' ? '1px solid #93c5fd' : '1px solid #e2e8f0',
+                                            background: navigatingDirection === 'prev' ? '#eff6ff' : '#f8fafc',
+                                            borderRadius: '6px',
+                                            color: navigatingDirection === 'prev' ? '#2563eb' : '#94a3b8',
+                                            cursor: 'not-allowed'
+                                        }}
+                                        disabled
+                                        title="Protocolo anterior"
+                                    >
+                                        {navigatingDirection === 'prev' ? <Loader2 size={16} className="animate-spin" /> : <ChevronLeft size={16} />}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="lab-btn"
+                                        style={{
+                                            padding: '0.4rem',
+                                            border: navigatingDirection === 'next' ? '1px solid #93c5fd' : '1px solid #e2e8f0',
+                                            background: navigatingDirection === 'next' ? '#eff6ff' : '#f8fafc',
+                                            borderRadius: '6px',
+                                            color: navigatingDirection === 'next' ? '#2563eb' : '#94a3b8',
+                                            cursor: 'not-allowed'
+                                        }}
+                                        disabled
+                                        title="Próximo protocolo"
+                                    >
+                                        {navigatingDirection === 'next' ? <Loader2 size={16} className="animate-spin" /> : <ChevronRight size={16} />}
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', padding: '0.2rem 0' }}>
+                            <div className="lab-ps-item">
+                                <span className="lab-ps-label">Protocolo:</span>
+                                <span
+                                    className="lab-ps-val font-semibold"
+                                    style={{
+                                        padding: '0.12rem 0.45rem',
+                                        borderRadius: '5px',
+                                        background: '#eff6ff',
+                                        color: '#1d4ed8',
+                                        border: '1px solid #bfdbfe',
+                                        fontWeight: 700
+                                    }}
+                                >
+                                    {formatProtocolDisplay(selectedAttendance.protocol_number)}
+                                </span>
+                            </div>
+                            <span style={{ fontSize: '0.88rem', color: '#64748b' }}>
+                                Obtendo dados do atendimento...
+                            </span>
+                        </div>
+                    </div>
+
+                    <div className="lab-card" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '0.65rem', padding: '3.5rem 1.5rem', background: '#fff', border: '1px solid #e2e8f0', borderRadius: '12px' }}>
+                        <Loader2 size={28} className="animate-spin" color="#3b82f6" />
+                        <span style={{ fontSize: '0.92rem', color: '#475569', fontWeight: 500 }}>
+                            Carregando exames do protocolo <strong>{formatProtocolDisplay(selectedAttendance.protocol_number)}</strong>...
+                        </span>
+                    </div>
+                </div>
+            )}
+
+            {/* Tela de Digitação e Resumo (Sempre condicionado a um atendimento selecionado e carregado) */}
+            {selectedAttendance && !isTransitioningAttendance && attendances.length > 0 && (
                 <div style={{ marginTop: '0.25rem' }}>
                     
                     {/* Resumo do Paciente com Ações Integradas */}
@@ -2039,9 +2304,9 @@ const LaboratorioResultados = () => {
                                     <div style={{
                                         position: 'absolute', top: '50%', right: '100%', 
                                         transform: 'translateY(-50%)', marginRight: '1rem',
-                                        background: feedbackMsg.type === 'success' ? '#d1fae5' : '#fee2e2',
-                                        color: feedbackMsg.type === 'success' ? '#047857' : '#b91c1c',
-                                        border: `1px solid ${feedbackMsg.type === 'success' ? '#10b981' : '#ef4444'}`,
+                                        background: feedbackMsg.type === 'success' ? '#d1fae5' : feedbackMsg.type === 'info' ? '#eff6ff' : '#fee2e2',
+                                        color: feedbackMsg.type === 'success' ? '#047857' : feedbackMsg.type === 'info' ? '#1d4ed8' : '#b91c1c',
+                                        border: `1px solid ${feedbackMsg.type === 'success' ? '#10b981' : feedbackMsg.type === 'info' ? '#93c5fd' : '#ef4444'}`,
                                         padding: '0.4rem 0.8rem', borderRadius: '6px',
                                         fontWeight: '600', fontSize: '0.85rem', zIndex: 10,
                                         whiteSpace: 'nowrap',
@@ -2063,28 +2328,41 @@ const LaboratorioResultados = () => {
                                     </button>
                                 )}
 
-                                {searchResults && selectedAttendance && (
+                                {selectedAttendance && (
                                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem', marginLeft: '0.25rem' }}>
-                                        <span style={{ fontSize: '0.85rem', color: '#64748b', fontWeight: 600, marginRight: '0.4rem' }}>
-                                            
-                                        </span>
                                         <button 
+                                            type="button"
                                             className="lab-btn" 
-                                            style={{ padding: '0.4rem', border: '1px solid #e2e8f0', background: '#fff', borderRadius: '6px', color: '#334155', cursor: 'pointer' }}
-                                            onClick={() => handleNavigatePatient('next')}
-                                            disabled={loading || saving}
-                                            title="Paciente anterior"
+                                            style={{
+                                                padding: '0.4rem',
+                                                border: navigatingDirection === 'prev' ? '1px solid #93c5fd' : '1px solid #e2e8f0',
+                                                background: navigatingDirection === 'prev' ? '#eff6ff' : '#fff',
+                                                borderRadius: '6px',
+                                                color: navigatingDirection === 'prev' ? '#2563eb' : '#334155',
+                                                cursor: (loading || saving || Boolean(navigatingDirection)) ? 'not-allowed' : 'pointer'
+                                            }}
+                                            onClick={() => handleNavigatePatient('prev')}
+                                            disabled={loading || saving || Boolean(navigatingDirection)}
+                                            title="Protocolo anterior"
                                         >
-                                            <ChevronLeft size={16} />
+                                            {navigatingDirection === 'prev' ? <Loader2 size={16} className="animate-spin" /> : <ChevronLeft size={16} />}
                                         </button>
                                         <button 
+                                            type="button"
                                             className="lab-btn" 
-                                            style={{ padding: '0.4rem', border: '1px solid #e2e8f0', background: '#fff', borderRadius: '6px', color: '#334155', cursor: 'pointer' }}
-                                            onClick={() => handleNavigatePatient('prev')}
-                                            disabled={loading || saving}
-                                            title="Próximo paciente"
+                                            style={{
+                                                padding: '0.4rem',
+                                                border: navigatingDirection === 'next' ? '1px solid #93c5fd' : '1px solid #e2e8f0',
+                                                background: navigatingDirection === 'next' ? '#eff6ff' : '#fff',
+                                                borderRadius: '6px',
+                                                color: navigatingDirection === 'next' ? '#2563eb' : '#334155',
+                                                cursor: (loading || saving || Boolean(navigatingDirection)) ? 'not-allowed' : 'pointer'
+                                            }}
+                                            onClick={() => handleNavigatePatient('next')}
+                                            disabled={loading || saving || Boolean(navigatingDirection)}
+                                            title="Próximo protocolo"
                                         >
-                                            <ChevronRight size={16} />
+                                            {navigatingDirection === 'next' ? <Loader2 size={16} className="animate-spin" /> : <ChevronRight size={16} />}
                                         </button>
                                     </div>
                                 )}
@@ -2094,12 +2372,91 @@ const LaboratorioResultados = () => {
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1.25rem', alignItems: 'center', borderBottom: '1px solid #f1f5f9', paddingBottom: '0.4rem' }}>
                                 <div className="lab-ps-item" style={{ borderRight: '1px solid #e2e8f0', paddingRight: '1.25rem' }}>
-                                    <span className="lab-ps-label">Cód. Paciente:</span> 
+                                    <span className="lab-ps-label">Protocolo:</span>
+                                    {isEditingProtocol ? (
+                                        <input
+                                            ref={directProtocolRef}
+                                            type="text"
+                                            className="lab-ps-val font-semibold"
+                                            placeholder="Ex.: 2026-5513"
+                                            value={directProtocolValue}
+                                            onChange={(e) => setDirectProtocolValue(e.target.value)}
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'Enter') {
+                                                    e.preventDefault();
+                                                    handleDirectProtocolSubmit();
+                                                } else if (e.key === 'Escape') {
+                                                    e.preventDefault();
+                                                    setIsEditingProtocol(false);
+                                                }
+                                            }}
+                                            onBlur={() => {
+                                                setIsEditingProtocol(false);
+                                            }}
+                                            style={{
+                                                width: '115px',
+                                                padding: '0.12rem 0.4rem',
+                                                border: '1px solid #3b82f6',
+                                                borderRadius: '4px',
+                                                outline: 'none',
+                                                background: '#fff',
+                                                color: '#1d4ed8',
+                                                fontWeight: 700,
+                                                fontFamily: 'inherit',
+                                                lineHeight: 'inherit',
+                                                margin: 0
+                                            }}
+                                        />
+                                    ) : (
+                                        <span
+                                            className="lab-ps-val font-semibold"
+                                            style={{
+                                                cursor: 'pointer',
+                                                padding: '0.12rem 0.45rem',
+                                                borderRadius: '5px',
+                                                background: '#eff6ff',
+                                                color: '#1d4ed8',
+                                                border: '1px solid #bfdbfe',
+                                                fontWeight: 700,
+                                                display: 'inline-flex',
+                                                alignItems: 'center',
+                                                gap: '0.3rem'
+                                            }}
+                                            onClick={() => {
+                                                const currentFormatted = formatProtocolDisplay(currentAttendance.protocol_number, '');
+                                                setDirectProtocolValue(currentFormatted);
+                                                setIsEditingPatientCode(false);
+                                                setIsEditingProtocol(true);
+                                                setTimeout(() => {
+                                                    if (directProtocolRef.current) {
+                                                        directProtocolRef.current.focus();
+                                                        directProtocolRef.current.select();
+                                                    }
+                                                }, 10);
+                                            }}
+                                            title="Clique para buscar ou ir diretamente a outro protocolo (ex.: 2026-5513 ou 5513)"
+                                        >
+                                            {formatProtocolDisplay(currentAttendance.protocol_number)}
+                                            <Pencil size={12} style={{ opacity: 0.75 }} />
+                                        </span>
+                                    )}
+                                </div>
+
+                                <div className="lab-ps-item" style={{ flex: 1, minWidth: '200px' }}>
+                                    <span className="lab-ps-label">Paciente:</span>{' '}
+                                    <span className="lab-ps-val text-primary" style={{ fontSize: '1.15rem', fontWeight: '600' }}>
+                                        {currentAttendance.pacienteNome}
+                                    </span>
+                                </div>
+
+                                <div className="lab-ps-item" style={{ fontSize: '0.82rem', color: '#64748b' }}>
+                                    <span className="lab-ps-label" style={{ fontWeight: 500 }}>Cód. Paciente:</span>
                                     {isEditingPatientCode ? (
                                         <input
                                             ref={directPatientCodeRef}
                                             type="text"
-                                            className="lab-ps-val font-semibold"
+                                            className="lab-ps-val"
+                                            placeholder="Cód. legado"
                                             value={directPatientCodeValue}
                                             onChange={(e) => setDirectPatientCodeValue(e.target.value)}
                                             onKeyDown={(e) => {
@@ -2112,18 +2469,16 @@ const LaboratorioResultados = () => {
                                                 }
                                             }}
                                             onBlur={() => {
-                                                // Se clicar fora, cancela
                                                 setIsEditingPatientCode(false);
                                             }}
                                             style={{
-                                                width: '65px',
-                                                padding: '0.1rem 0.3rem',
+                                                width: '78px',
+                                                padding: '0.1rem 0.35rem',
                                                 border: '1px solid #cbd5e1',
                                                 borderRadius: '4px',
                                                 outline: 'none',
-                                                marginLeft: '0.1rem',
                                                 background: '#fff',
-                                                color: 'inherit',
+                                                color: '#334155',
                                                 fontFamily: 'inherit',
                                                 lineHeight: 'inherit',
                                                 margin: 0
@@ -2131,10 +2486,11 @@ const LaboratorioResultados = () => {
                                         />
                                     ) : (
                                         <span 
-                                            className="lab-ps-val font-semibold" 
-                                            style={{ cursor: 'pointer', padding: '0.1rem 0.3rem', borderRadius: '4px', marginLeft: '0.1rem' }}
+                                            className="lab-ps-val" 
+                                            style={{ cursor: 'pointer', padding: '0.1rem 0.35rem', borderRadius: '4px', color: '#475569', fontWeight: 500 }}
                                             onClick={() => {
                                                 setDirectPatientCodeValue(currentAttendance.pacienteCodigo || '');
+                                                setIsEditingProtocol(false);
                                                 setIsEditingPatientCode(true);
                                                 setTimeout(() => {
                                                     if (directPatientCodeRef.current) {
@@ -2143,15 +2499,14 @@ const LaboratorioResultados = () => {
                                                     }
                                                 }, 10);
                                             }}
-                                            title="Ir para outro paciente"
-                                            onMouseEnter={(e) => e.target.style.background = '#f1f5f9'}
-                                            onMouseLeave={(e) => e.target.style.background = 'transparent'}
+                                            title="Busca alternativa pelo código legado do paciente"
+                                            onMouseEnter={(e) => { e.currentTarget.style.background = '#f1f5f9'; }}
+                                            onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; }}
                                         >
-                                            {currentAttendance.pacienteCodigo}
+                                            {currentAttendance.pacienteCodigo || '---'}
                                         </span>
                                     )}
                                 </div>
-                                <div className="lab-ps-item" style={{ flex: 1 }}><span className="lab-ps-label">Paciente:</span> <span className="lab-ps-val text-primary" style={{ fontSize: '1.15rem', fontWeight: '600' }}>{currentAttendance.pacienteNome}</span></div>
                             </div>
                             
                             <div style={{ display: 'flex', flexWrap: 'nowrap', gap: '1rem', alignItems: 'center', fontSize: '0.85rem', width: '100%', overflow: 'visible' }}>
@@ -3032,6 +3387,102 @@ const LaboratorioResultados = () => {
                 </div>
             )}
 
+            {/* Modal de seleção para buscas com múltiplos atendimentos correspondentes */}
+            {disambiguationOptions && (
+                <div
+                    className="unsaved-result-modal-overlay"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="disambiguation-modal-title"
+                >
+                    <div className="unsaved-result-modal" style={{ maxWidth: '620px', width: '92%' }}>
+                        <div className="unsaved-result-modal-header" style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                            <div>
+                                <h2 id="disambiguation-modal-title" className="unsaved-result-modal-title">
+                                    {disambiguationOptions.title}
+                                </h2>
+                                <p className="unsaved-result-modal-subtitle" style={{ marginTop: '0.25rem' }}>
+                                    {disambiguationOptions.subtitle}
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setDisambiguationOptions(null)}
+                                style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: '#64748b', padding: '4px' }}
+                                title="Fechar"
+                            >
+                                <X size={18} />
+                            </button>
+                        </div>
+
+                        <div className="unsaved-result-modal-body" style={{ maxHeight: '340px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '0.55rem', padding: '0.25rem 0' }}>
+                            {(disambiguationOptions.items || []).map((item) => (
+                                <div
+                                    key={item.id}
+                                    onClick={() => openResolvedAttendanceWithCheck(item)}
+                                    style={{
+                                        display: 'flex',
+                                        justifyContent: 'space-between',
+                                        alignItems: 'center',
+                                        gap: '0.75rem',
+                                        padding: '0.7rem 0.9rem',
+                                        border: '1px solid #e2e8f0',
+                                        borderRadius: '8px',
+                                        background: '#f8fafc',
+                                        cursor: 'pointer'
+                                    }}
+                                    onMouseEnter={(e) => { e.currentTarget.style.borderColor = '#3b82f6'; e.currentTarget.style.background = '#eff6ff'; }}
+                                    onMouseLeave={(e) => { e.currentTarget.style.borderColor = '#e2e8f0'; e.currentTarget.style.background = '#f8fafc'; }}
+                                >
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem', minWidth: 0 }}>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                                            <span style={{ fontWeight: 700, color: '#1d4ed8', fontSize: '0.92rem' }}>
+                                                Protocolo {formatProtocolDisplay(item.protocol_number)}
+                                            </span>
+                                            {item.attendance_date && (
+                                                <span style={{ fontSize: '0.78rem', color: '#475569', background: '#fff', padding: '0.1rem 0.45rem', borderRadius: '12px', border: '1px solid #cbd5e1' }}>
+                                                    {item.attendance_date.split('-').reverse().join('/')}
+                                                </span>
+                                            )}
+                                            <span style={{ fontSize: '0.76rem', color: '#64748b' }}>
+                                                Cód. Paciente: {item.pacienteCodigo || '---'}
+                                            </span>
+                                        </div>
+                                        <span style={{ fontWeight: 600, color: '#0f172a', fontSize: '0.88rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                            {item.pacienteNome}
+                                        </span>
+                                        <span style={{ fontSize: '0.76rem', color: '#64748b' }}>
+                                            Origem: {formatAttendanceOrigin(item.attendance_origin) || '---'} • Exames: {item.examesTotal || 0} • Status: {item.statusGeral || '---'}
+                                        </span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        className="lab-btn lab-btn-primary"
+                                        style={{ padding: '0.35rem 0.75rem', fontSize: '0.8rem', whiteSpace: 'nowrap' }}
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            openResolvedAttendanceWithCheck(item);
+                                        }}
+                                    >
+                                        Selecionar
+                                    </button>
+                                </div>
+                            ))}
+                        </div>
+
+                        <div className="unsaved-result-modal-footer">
+                            <button
+                                type="button"
+                                className="unsaved-btn-neutral"
+                                onClick={() => setDisambiguationOptions(null)}
+                            >
+                                Cancelar
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
             <LabRefTooltip 
                 isOpen={!!activeTooltip} 
                 anchorEl={activeTooltip?.anchorEl} 
@@ -3049,9 +3500,17 @@ const LaboratorioResultados = () => {
                     attendance={currentAttendance}
                     onClose={() => setShowGerenciarExamesModal(false)}
                     onChanged={async () => {
-                        const protocol = currentAttendance?.protocol_number || selectedAttendance?.protocol_number;
-                        if (protocol) {
-                            const updated = await carregarDados(protocol, selectedExamId);
+                        const attId = currentAttendance?.id || selectedAttendance?.id || null;
+                        const protocol = currentAttendance?.protocol_number || selectedAttendance?.protocol_number || null;
+                        if (attId || protocol) {
+                            const updated = await carregarDados(
+                                {
+                                    attendanceId: attId,
+                                    tenantId: currentAttendance?.tenant_id || selectedAttendance?.tenant_id || currentTenantId || null,
+                                    protocolNumber: protocol
+                                },
+                                selectedExamId
+                            );
                             const remaining = updated?.[0]?.resultados || [];
                             if (remaining.length === 0) {
                                 lastFocusedExamRef.current = null;
