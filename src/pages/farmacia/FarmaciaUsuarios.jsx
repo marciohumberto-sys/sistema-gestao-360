@@ -4,8 +4,9 @@ import { Navigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { canAccessFarmacia, canManageFarmaciaUsers, canWriteFarmacia } from '../../utils/farmaciaAcl';
 import FarmaciaUnitBadge from './FarmaciaUnitBadge';
+import { useFarmacia } from './FarmaciaContext';
 import FarmaciaAlertModal from './components/FarmaciaAlertModal';
-import { getCurrentTenantId, fetchFarmaciaUsers, createFarmaciaUser, updateFarmaciaUser, toggleFarmaciaUserStatus, deleteFarmaciaUser } from '../../services/farmaciaUsers.service';
+import { getCurrentTenantId, fetchFarmaciaUsers, createFarmaciaUser, updateFarmaciaUser, updateFarmaciaUserUnits, toggleFarmaciaUserStatus, deleteFarmaciaUser } from '../../services/farmaciaUsers.service';
 import { resetUserTemporaryPassword } from '../../services/passwordService';
 import './FarmaciaPages.css';
 
@@ -14,6 +15,19 @@ const FarmaciaUsuarios = () => {
     const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
     const hasAccess = canAccessFarmacia(role, '/farmacia/usuarios');
     const canWrite = canWriteFarmacia(role);
+    const { unidades, isUnitResolved } = useFarmacia();
+    const gestorScopes = (scopes || []).filter(s =>
+        s.module_key === 'FARMACIA' && s.is_active === true &&
+        s.tenant_id === tenantLink?.tenant_id && s.user_id === authUser?.id &&
+        s.secretariat_id && s.unit_id
+    );
+    const canEditOperatorUnits = role === 'GESTOR' && canWrite &&
+        tenantLink?.is_active === true && isUnitResolved &&
+        gestorScopes.some(scope => ['UPA', 'UMSJ'].every(name =>
+            (unidades || []).some(unit => unit.label === name && gestorScopes.some(s =>
+                s.secretariat_id === scope.secretariat_id && s.unit_id === unit.id
+            ))
+        ));
 
     const [busca, setBusca] = useState('');
     const [perfilFiltro, setPerfilFiltro] = useState('Todos');
@@ -23,6 +37,7 @@ const FarmaciaUsuarios = () => {
     const [usuarios, setUsuarios] = useState([]);
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [editingUser, setEditingUser] = useState(null);
+    const [isUnitsOnlyEdit, setIsUnitsOnlyEdit] = useState(false);
     const [toast, setToast] = useState(false);
     const [isLoading, setIsLoading] = useState(true);
     const [isSaving, setIsSaving] = useState(false);
@@ -53,6 +68,12 @@ const FarmaciaUsuarios = () => {
     });
 
     const openModal = (user = null) => {
+        const unitsOnly = role === 'GESTOR' && user?.profile === 'OPERADOR' && user?.status === 'ATIVO';
+        if (unitsOnly && (!canEditOperatorUnits || user.id === authUser?.id)) {
+            showAlert('Acesso restrito', 'A edição de unidades exige autorização de gestor nas duas unidades da Farmácia.', 'error');
+            return;
+        }
+        setIsUnitsOnlyEdit(unitsOnly);
         if (user) {
             setEditingUser(user);
             let extractedLogin = '';
@@ -63,7 +84,7 @@ const FarmaciaUsuarios = () => {
                     extractedLogin = user.email.split('@')[0];
                 }
             }
-            setFormData({ ...user, login: extractedLogin });
+            setFormData({ ...user, login: extractedLogin, units: [...(user.units || [])] });
         } else {
             setEditingUser(null);
             setFormData({
@@ -79,7 +100,7 @@ const FarmaciaUsuarios = () => {
 
     const closeModal = () => setIsModalOpen(false);
 
-    const carregarUsuarios = async () => {
+    const carregarUsuarios = async (preserveOnError = false) => {
         setIsLoading(true);
         try {
             const tenantId = await getCurrentTenantId();
@@ -89,11 +110,13 @@ const FarmaciaUsuarios = () => {
             const allowedUnitNames = isSuperAdmin ? ['TODAS'] : farmaciaScopes.map(s => s.unit);
             const bypassUnits = role === 'VISUALIZADOR' ? allowedUnitNames : null;
             
-            const data = await fetchFarmaciaUsers(tenantId, bypassUnits);
+            const data = await fetchFarmaciaUsers(tenantId, bypassUnits, role === 'GESTOR');
             setUsuarios(data || []);
+            return true;
         } catch (e) {
             console.error('Erro na carga dos usuários da farmácia:', e);
-            setUsuarios([]); // Empty state orgânico se ainda não houver RPC no backend
+            if (!preserveOnError) setUsuarios([]); // Empty state orgânico se ainda não houver RPC no backend
+            return false;
         } finally {
             setIsLoading(false);
         }
@@ -121,7 +144,7 @@ const FarmaciaUsuarios = () => {
             await toggleFarmaciaUserStatus(tenantLinkId, novoIsActive);
         } catch (e) {   
             console.error(e);
-            showAlert('Erro de Conexão', 'Falha ao atualizar o status na nuvem.', 'error');
+            showAlert('Erro de Conexão', e.message || 'Falha ao atualizar o status.', 'error');
             // Reverte fallback
             setUsuarios(prev => prev.map(u => u.id === user.id ? { ...u, status: user.status } : u));
         }
@@ -144,7 +167,7 @@ const FarmaciaUsuarios = () => {
         setDeletingId(userToDelete.id);
         try {
             await deleteFarmaciaUser(userToDelete);
-            setToast('Usuário excluído com sucesso!');
+            setToast('Acesso ao módulo removido com sucesso!');
             setIsDeleteModalOpen(false);
             setUserToDelete(null);
             await carregarUsuarios();
@@ -207,6 +230,42 @@ const FarmaciaUsuarios = () => {
         }
 
         if (isSaving) return;
+
+        // Edição exclusiva de unidades: nunca encaminhar à Edge Function genérica.
+        if (isUnitsOnlyEdit) {
+            if (!canEditOperatorUnits || !editingUser || editingUser.id === authUser?.id ||
+                editingUser.profile !== 'OPERADOR' || editingUser.status !== 'ATIVO') {
+                showAlert('Acesso restrito', 'Você não possui autorização para alterar estas unidades.', 'error');
+                return;
+            }
+            const selectedUnits = [...new Set(formData.units || [])];
+            if (!selectedUnits.length || selectedUnits.some(unit => !['UPA', 'UMSJ'].includes(unit))) {
+                showAlert('Unidade obrigatória', 'Selecione UPA, UMSJ ou ambas.', 'warning');
+                return;
+            }
+            setIsSaving(true);
+            try {
+                const tenantId = await getCurrentTenantId();
+                if (tenantId !== tenantLink?.tenant_id) throw new Error('O município da sessão foi alterado. Entre novamente.');
+                const result = await updateFarmaciaUserUnits(tenantId, editingUser.id, selectedUnits);
+                // Manter a resposta confirmada mesmo se a recarga da lista falhar.
+                setUsuarios(prev => prev.map(user => user.id === editingUser.id ? { ...user, units: result.units } : user));
+                const refreshed = await carregarUsuarios(true);
+                closeModal();
+                setToast('Unidades do colaborador atualizadas com sucesso!');
+                if (!refreshed) {
+                    showAlert('Unidades atualizadas', 'As unidades foram salvas, mas não foi possível recarregar a lista. Atualize a página.', 'warning');
+                }
+            } catch (e) {
+                console.error(e);
+                showAlert('Erro ao Salvar', 'Erro ao atualizar as unidades: ' + (e.message || 'Falha de comunicação BD.'), 'error');
+            } finally {
+                setIsSaving(false);
+                setTimeout(() => setToast(false), 3000);
+            }
+            return;
+        }
+
         setIsSaving(true);
         
         let finalUnits = [...formData.units];
@@ -217,7 +276,7 @@ const FarmaciaUsuarios = () => {
         const trimmedLogin = formData.login.trim().toLowerCase();
         const emailParsed = trimmedLogin === 'marcio.humberto' ? 'marcio.humberto@gmail.com' : `${trimmedLogin}@farmacia.local`;
         
-        const payload = { ...formData, email: emailParsed, units: finalUnits };
+        const payload = { ...formData, email: editingUser && editingUser.email?.split('@')[0].toLowerCase() === trimmedLogin ? editingUser.email : emailParsed, units: finalUnits };
         delete payload.login;
 
         try {
@@ -515,7 +574,7 @@ const FarmaciaUsuarios = () => {
                                                             }}
                                                         >
                                                             <UserX size={16} />
-                                                            <span className="premium-tooltip">Excluir Usuário</span>
+                                                            <span className="premium-tooltip">Remover acesso</span>
                                                         </button>
                                                     </>
                                                 ) : (
@@ -536,13 +595,18 @@ const FarmaciaUsuarios = () => {
                 <div className="farmacia-modal-overlay">
                     <div className="farmacia-modal-content" style={{ width: '560px', maxWidth: '90vw' }}>
                         <div className="farmacia-modal-header" style={{ padding: '1.25rem 1.5rem', borderBottom: '1px solid var(--border)' }}>
-                            <h2 className="farmacia-modal-title">{editingUser ? 'Editar Usuário' : 'Novo Usuário da Farmácia'}</h2>
-                            <button type="button" className="farmacia-modal-close" onClick={closeModal}>
+                            <h2 className="farmacia-modal-title">{isUnitsOnlyEdit ? 'Editar Unidades do Colaborador' : editingUser ? 'Editar Usuário' : 'Novo Usuário da Farmácia'}</h2>
+                            <button type="button" className="farmacia-modal-close" onClick={closeModal} disabled={isSaving}>
                                 <XCircle size={20} />
                             </button>
                         </div>
 
                         <form onSubmit={handleSave} style={{ padding: '1rem 1.25rem' }}>
+                            {isUnitsOnlyEdit && (
+                                <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', margin: '0 0 1rem' }}>
+                                    Altere apenas as unidades autorizadas. Nome, usuário, perfil e status permanecem inalterados.
+                                </p>
+                            )}
                             <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '1rem', marginBottom: '1.25rem' }}>
                                 
                                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
@@ -551,7 +615,9 @@ const FarmaciaUsuarios = () => {
                                         <input 
                                             type="text" 
                                             required 
-                                            value={formData.name} 
+                                            value={formData.name}
+                                            readOnly={isUnitsOnlyEdit}
+                                            disabled={isUnitsOnlyEdit || isSaving}
                                             onChange={e => setFormData({...formData, name: e.target.value})}
                                             className="farmacia-input" 
                                             placeholder="Ex: João da Silva" 
@@ -565,7 +631,9 @@ const FarmaciaUsuarios = () => {
                                         <input 
                                             type="text" 
                                             required 
-                                            value={formData.login} 
+                                            value={formData.login}
+                                            readOnly={isUnitsOnlyEdit}
+                                            disabled={isUnitsOnlyEdit || isSaving}
                                             onChange={e => {
                                                 const val = e.target.value.toLowerCase().replace(/\s+/g, '').replace(/[^a-z0-9.]/g, '');
                                                 setFormData({...formData, login: val});
@@ -590,6 +658,7 @@ const FarmaciaUsuarios = () => {
                                                 onFocus={e => { e.target.style.borderColor = 'var(--color-primary)'; e.target.style.boxShadow = '0 0 0 3px rgba(0, 180, 150, 0.1)'; }}
                                                 onBlur={e => { e.target.style.borderColor = 'var(--border)'; e.target.style.boxShadow = 'none'; }}
                                                 value={formData.profile}
+                                                disabled={isUnitsOnlyEdit || isSaving}
                                                 onChange={e => {
                                                     const prof = e.target.value;
                                                     setFormData({
@@ -607,20 +676,21 @@ const FarmaciaUsuarios = () => {
                                         </div>
 
                                         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                                            <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Unidade Operacional</label>
+                                            <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{isUnitsOnlyEdit ? 'Unidades operacionais autorizadas' : 'Unidade Operacional'}</label>
                                             <div style={{ display: 'flex', gap: '1.25rem', flexWrap: 'wrap' }}>
                                                 {['UPA', 'UMSJ'].map(unit => (
                                                     <label key={unit} style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.9rem', cursor: 'pointer', opacity: 0.9 }}>
                                                         <input 
-                                                            type={formData.profile === 'GESTOR' ? 'checkbox' : 'radio'}
-                                                            name={formData.profile === 'OPERADOR' ? "unit_radio" : `unit_${unit}`}
+                                                            type={isUnitsOnlyEdit || formData.profile === 'GESTOR' ? 'checkbox' : 'radio'}
+                                                            name={isUnitsOnlyEdit ? `unit_${unit}` : formData.profile === 'OPERADOR' ? 'unit_radio' : `unit_${unit}`}
                                                             checked={formData.units.includes(unit)}
+                                                            disabled={isSaving || (isUnitsOnlyEdit && !canEditOperatorUnits)}
                                                             onChange={(e) => {
-                                                                if (formData.profile === 'GESTOR') {
+                                                                if (isUnitsOnlyEdit || formData.profile === 'GESTOR') {
                                                                     const checked = e.target.checked;
                                                                     setFormData(prev => ({
                                                                         ...prev, 
-                                                                        units: checked ? [...prev.units, unit] : prev.units.filter(u => u !== unit)
+                                                                        units: checked ? [...new Set([...prev.units, unit])] : prev.units.filter(u => u !== unit)
                                                                     }));
                                                                 } else {
                                                                     setFormData(prev => ({
@@ -635,7 +705,8 @@ const FarmaciaUsuarios = () => {
                                                     </label>
                                                 ))}
                                             </div>
-                                            {formData.profile === 'GESTOR' && <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Múltipla seleção permitida.</span>}
+                                            {(isUnitsOnlyEdit || formData.profile === 'GESTOR') && <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Múltipla seleção permitida.</span>}
+                                            {isUnitsOnlyEdit && formData.units.length === 0 && <span role="alert" style={{ fontSize: '0.75rem', color: '#b91c1c' }}>Selecione pelo menos uma unidade.</span>}
                                         </div>
                                     </div>
 
@@ -677,6 +748,7 @@ const FarmaciaUsuarios = () => {
                                     <select 
                                         className="farmacia-filter-select"
                                         value={formData.status}
+                                        disabled={isUnitsOnlyEdit || isSaving}
                                         onChange={e => setFormData({...formData, status: e.target.value})}
                                         style={{ width: '100%', height: '42px', padding: '0 14px', borderRadius: '8px', border: '1px solid var(--border)', outline: 'none', transition: 'all 0.2s', backgroundColor: '#fff' }}
                                         onFocus={e => { e.target.style.borderColor = 'var(--color-primary)'; e.target.style.boxShadow = '0 0 0 3px rgba(0, 180, 150, 0.1)'; }}
@@ -701,13 +773,13 @@ const FarmaciaUsuarios = () => {
                                 </button>
                                 <button 
                                     type="submit" 
-                                    disabled={isSaving}
+                                    disabled={isSaving || (isUnitsOnlyEdit && (!canEditOperatorUnits || formData.units.length === 0))}
                                     style={{ background: isSaving ? '#64748b' : '#0f4a44', color: '#fff', border: 'none', fontWeight: 700, padding: '10px 24px', borderRadius: '8px', cursor: isSaving ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', gap: '8px', transition: 'all 0.2s cubic-bezier(0.4, 0.0, 0.2, 1)', boxShadow: isSaving ? 'none' : '0 4px 12px rgba(15, 74, 68, 0.2)' }}
                                     onMouseEnter={e => { if (!isSaving) { e.currentTarget.style.background = '#135c55'; e.currentTarget.style.transform = 'translateY(-2px)'; e.currentTarget.style.boxShadow = '0 6px 16px rgba(15, 74, 68, 0.3)'; } }}
                                     onMouseLeave={e => { if (!isSaving) { e.currentTarget.style.background = '#0f4a44'; e.currentTarget.style.transform = 'translateY(0)'; e.currentTarget.style.boxShadow = '0 4px 12px rgba(15, 74, 68, 0.2)'; } }}
                                     onMouseDown={e => { if (!isSaving) { e.currentTarget.style.transform = 'translateY(1px)'; e.currentTarget.style.boxShadow = '0 2px 6px rgba(15, 74, 68, 0.2)'; } }}
                                 >
-                                    {isSaving ? 'Salvando...' : 'Salvar Usuário'}
+                                    {isSaving ? 'Salvando...' : isUnitsOnlyEdit ? 'Salvar Unidades' : 'Salvar Usuário'}
                                 </button>
                             </div>
                         </form>
@@ -735,14 +807,14 @@ const FarmaciaUsuarios = () => {
                             <div style={{ padding: '8px', borderRadius: '10px', background: 'rgba(239, 68, 68, 0.1)', color: '#ef4444', display: 'flex' }}>
                                 <AlertTriangle size={20} />
                             </div>
-                            <h2 className="farmacia-modal-confirm-title">Excluir usuário</h2>
+                            <h2 className="farmacia-modal-confirm-title">Remover acesso</h2>
                         </div>
                         <div className="farmacia-modal-confirm-body">
                             <p className="farmacia-modal-confirm-msg">
-                                Deseja realmente excluir o usuário <strong>{userToDelete?.name}</strong>?
+                                Deseja realmente remover o acesso de <strong>{userToDelete?.name}</strong>?
                             </p>
                             <p className="farmacia-modal-confirm-warning">
-                                Essa ação não poderá ser desfeita.
+                                Somente o acesso a este módulo será removido. A conta e o histórico serão preservados.
                             </p>
                         </div>
                         <div className="farmacia-modal-confirm-footer">
@@ -764,11 +836,11 @@ const FarmaciaUsuarios = () => {
                             >
                                 {deletingId ? (
                                     <>
-                                        <div className="spinner-border" style={{ width: '14px', height: '14px', border: '2px solid' }} /> Excluindo...
+                                        <div className="spinner-border" style={{ width: '14px', height: '14px', border: '2px solid' }} /> Removendo...
                                     </>
                                 ) : (
                                     <>
-                                        <Trash2 size={16} /> Excluir
+                                        <Trash2 size={16} /> Remover acesso
                                     </>
                                 )}
                             </button>
