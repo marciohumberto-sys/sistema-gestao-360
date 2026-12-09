@@ -20,7 +20,7 @@ const OrdensFornecimento = () => {
     const navigate = useNavigate();
     const location = useLocation();
     const { tenantId } = useTenant();
-    const { user, tenantLink, isSuperAdmin } = useAuth();
+    const { authUser: user, tenantLink, isSuperAdmin } = useAuth();
     
     const {
         entidadeAtiva,

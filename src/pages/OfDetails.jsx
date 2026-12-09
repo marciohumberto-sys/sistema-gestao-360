@@ -16,7 +16,7 @@ const OfDetails = () => {
     const { id } = useParams();
     const navigate = useNavigate();
     const { tenantId } = useTenant();
-    const { user, tenantLink, isSuperAdmin } = useAuth();
+    const { authUser: user, tenantLink, isSuperAdmin } = useAuth();
     const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
 
     const {
@@ -24,12 +24,12 @@ const OfDetails = () => {
         entidadeAtivaId,
         loading: comprasContextLoading
     } = useCompras();
-
+	
+	const [ofData, setOfData] = useState(null);
     const isAdministracao = entidadeAtiva?.codigo === 'ADMINISTRACAO';
     const canWrite = isAdministracao && canWriteCompras(role);
     const canWriteSaude = !isAdministracao && canWriteCompras(role) && ofData?.entidade_gestora_id === entidadeAtivaId;
 
-    const [ofData, setOfData] = useState(null);
     const [isLoading, setIsLoading] = useState(true);
     const [feedback, setFeedback] = useState(null);
     const [isSubmitting, setIsSubmitting] = useState(false);
