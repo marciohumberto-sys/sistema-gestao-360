@@ -1,55 +1,19 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { 
-    FileText, Download, Search, Printer, AlertCircle
+    Download, Search, Printer, AlertCircle
 } from 'lucide-react';
 import './LaboratorioRelatorios.css';
-import { laboratorioResultadosService } from '../../services/api/laboratorioResultados.service';
-import { laboratorioConfiguracoesService } from '../../services/api/laboratorioConfiguracoes.service';
-import { supabase } from '../../lib/supabase';
+import {
+    laboratorioRelatoriosService,
+    resolveTabFilters,
+    buildPeriodoReport,
+    buildExamesReport,
+    buildOrigemReport,
+    buildMedicoReport
+} from '../../services/api/laboratorioRelatorios.service';
+import { useAuth } from '../../context/AuthContext';
 import { TODAS_ORIGENS, normalizeString } from '../../utils/laboratorioHelpers';
 import ExcelJS from 'exceljs';
-
-const BPA_CODES = {
-  AUR: '0202010120',
-  BIL: '0202010201',
-  HDL: '0202010279',
-  LDL: '0202010287',
-  COL: '0202010295',
-  CRE: '0202010317',
-  GLI: '0202010473',
-  GPP: '0202010473',
-  TGO: '0202010643',
-  TGP: '0202010651',
-  TRI: '0202010678',
-  URE: '0202010694',
-  B12: '0202010708',
-  TC: '0202020070',
-  TS: '0202020096',
-  TPI: '0202031209',
-  BHCG: '0202060217',
-  TAP: '0202020142',
-  VHS: '0202020150',
-  HEMO: '0202020380',
-  LATEX: '0202030075',
-  PCR: '0202030202',
-  HIV: '0202030300',
-  ASO: '0202030474',
-  ASLO: '0202030474',
-  HCV: '0202030679',
-  HBSAG: '0202030970',
-  TROPONINA: '0202031209',
-  PAR: '0202040127',
-  URI: '0202050017',
-  TSH: '0202060250',
-  T4: '0202060373',
-  T4L: '0202060381'
-};
-
-const getBpaCode = (code) => {
-    if (!code) return '-';
-    const normalized = code.trim().toUpperCase();
-    return BPA_CODES[normalized] || '-';
-};
 
 const formatDataToBR = (dateString) => {
     if (!dateString) return '-';
@@ -75,152 +39,108 @@ const getTodayFormat = () => {
 };
 
 const LaboratorioRelatorios = () => {
-    const [activeTab, setActiveTab] = useState('periodo'); // 'periodo', 'exame', 'origem'
+    const { tenantLink, loading: authLoading } = useAuth();
+    const activeTenantId = tenantLink?.tenant_id || null;
+
+    const [activeTab, setActiveTab] = useState('periodo'); // 'periodo', 'exames', 'origem', 'medico'
 
     const [formFilters, setFormFilters] = useState({
         dataInicial: getTodayFormat(),
         dataFinal: getTodayFormat(),
         codigo: '',
         origem: 'Todas',
-        exame: '' // codigo do exame
+        exame: '' // id do exame selecionado
     });
 
     const [loading, setLoading] = useState(false);
-    
+
     const [periodResults, setPeriodResults] = useState([]);
     const [examResults, setExamResults] = useState([]);
     const [originResults, setOriginResults] = useState([]);
     const [medicoResults, setMedicoResults] = useState([]);
-    
-    const attendances = activeTab === 'exames' ? examResults : periodResults;
-    
-    const attendancesToRender = useMemo(() => {
-        if (activeTab !== 'exames') return attendances;
-        const flatList = [];
-        attendances.forEach(att => {
-            const exames = att.examesList || [];
-            exames.forEach(ex => {
-                if (formFilters.exame && ex.id !== formFilters.exame) return;
-                flatList.push({ ...att, exameUnico: ex.code, exameUnicoName: ex.name });
-            });
-        });
-        return flatList;
-    }, [attendances, activeTab, formFilters.exame]);
-    
-    const distinctPatientsCount = useMemo(() => {
-        return new Set(attendancesToRender.map(a => a.pacienteCodigo)).size;
-    }, [attendancesToRender]);
 
-    const originReportData = useMemo(() => {
-        if (activeTab !== 'origem') return [];
-        const examCounts = {};
-        originResults.forEach(att => {
-            const exames = att.examesBrutos || att.examesList || [];
-            exames.forEach(ex => {
-                if (!examCounts[ex.code]) {
-                    examCounts[ex.code] = {
-                        codigo_bpa: getBpaCode(ex.code),
-                        exame: ex.code,
-                        descricao: ex.name,
-                        quantidade: 0,
-                        distinctPatients: new Set(),
-                        sortOrder: ex.print_order || 999
-                    };
-                }
-                examCounts[ex.code].quantidade += 1;
-                if (att.pacienteCodigo) {
-                    examCounts[ex.code].distinctPatients.add(att.pacienteCodigo);
-                }
-            });
-        });
-        const result = Object.values(examCounts).map(item => ({
-            ...item,
-            pacientes: item.distinctPatients.size
-        })).sort((a, b) => a.sortOrder - b.sortOrder);
-        return result;
-    }, [originResults, activeTab]);
+    const [hasSearchedByTab, setHasSearchedByTab] = useState({
+        periodo: false,
+        exames: false,
+        origem: false,
+        medico: false
+    });
 
-    const medicoReportData = useMemo(() => {
-        if (activeTab !== 'medico') return [];
-        const examCounts = {};
-        medicoResults.forEach(att => {
-            const exames = att.examesBrutos || att.examesList || [];
-            const doctorName = att.requesting_doctor || 'NÃO INFORMADO';
-            const doctorCrm = att.requesting_doctor_crm || '---';
-            
-            exames.forEach(ex => {
-                const key = `${doctorName}|${doctorCrm}|${ex.code}`;
-                if (!examCounts[key]) {
-                    examCounts[key] = {
-                        medico: doctorName,
-                        crm: doctorCrm,
-                        codigo: ex.code,
-                        exame: ex.name,
-                        quantidade: 0
-                    };
-                }
-                examCounts[key].quantidade += 1;
-            });
-        });
-        const result = Object.values(examCounts).sort((a, b) => {
-            const medicoA = a.medico === 'NÃO INFORMADO' ? 'ZZZ' : a.medico;
-            const medicoB = b.medico === 'NÃO INFORMADO' ? 'ZZZ' : b.medico;
-            if (medicoA !== medicoB) return medicoA.localeCompare(medicoB);
-            if (b.quantidade !== a.quantidade) return b.quantidade - a.quantidade;
-            return a.exame.localeCompare(b.exame);
-        });
-        return result;
-    }, [medicoResults, activeTab]);
+    const [searchErrors, setSearchErrors] = useState({
+        periodo: null,
+        exames: null,
+        origem: null,
+        medico: null
+    });
 
-    const totalExamesOrigem = useMemo(() => {
-        return originReportData.reduce((acc, curr) => acc + curr.quantidade, 0);
-    }, [originReportData]);
+    const [appliedFiltersByTab, setAppliedFiltersByTab] = useState({
+        periodo: null,
+        exames: null,
+        origem: null,
+        medico: null
+    });
 
-    const distinctPatientsOrigem = useMemo(() => {
-        if (activeTab !== 'origem') return 0;
-        const globalSet = new Set();
-        originResults.forEach(att => {
-            if (att.pacienteCodigo && att.examesList && att.examesList.length > 0) {
-                globalSet.add(att.pacienteCodigo);
-            }
-        });
-        return globalSet.size;
-    }, [originResults, activeTab]);
+    const hasSearched = Boolean(hasSearchedByTab[activeTab]);
+    const currentError = searchErrors[activeTab] || null;
+    const activeAppliedFilters = useMemo(
+        () => appliedFiltersByTab[activeTab] || resolveTabFilters(activeTab, formFilters),
+        [appliedFiltersByTab, activeTab, formFilters]
+    );
 
-    const [hasSearchedPeriod, setHasSearchedPeriod] = useState(false);
-    const [hasSearchedExam, setHasSearchedExam] = useState(false);
-    const [hasSearchedOrigin, setHasSearchedOrigin] = useState(false);
-    
-    const hasSearched = activeTab === 'exames' ? hasSearchedExam : (activeTab === 'origem' ? hasSearchedOrigin : hasSearchedPeriod);
-    
-    // Exams for dropdown
-    const [baseExamsList, setBaseExamsList] = useState([]); // dynamic from fetched attendances
-    
+    const periodoReport = useMemo(() => buildPeriodoReport(periodResults), [periodResults]);
+    const examesReport = useMemo(
+        () => buildExamesReport(examResults, appliedFiltersByTab.exames?.exam_id || ''),
+        [examResults, appliedFiltersByTab.exames]
+    );
+    const origemReport = useMemo(() => buildOrigemReport(originResults), [originResults]);
+    const medicoReport = useMemo(() => buildMedicoReport(medicoResults), [medicoResults]);
+
+    const attendancesToRender = activeTab === 'exames' ? examesReport.rows : periodoReport.rows;
+    const distinctPatientsCount = examesReport.distinctPatientsCount;
+    const totalExames = periodoReport.totalExames;
+
+    const originReportData = activeTab === 'origem' ? origemReport.rows : [];
+    const totalExamesOrigem = activeTab === 'origem' ? origemReport.totalExamesOrigem : 0;
+    const distinctPatientsOrigem = activeTab === 'origem' ? origemReport.distinctPatientsOrigem : 0;
+
+    const medicoReportData = activeTab === 'medico' ? medicoReport.rows : [];
+    const totalExamesMedico = activeTab === 'medico' ? medicoReport.totalExamesMedico : 0;
+    const distinctMedicosCount = activeTab === 'medico' ? medicoReport.distinctMedicosCount : 0;
+
+    // Catálogo de exames para o filtro
+    const [baseExamsList, setBaseExamsList] = useState([]);
+    const [examsLoadError, setExamsLoadError] = useState(null);
+
     // Custom Dropdown State for Origem
     const [isOriginOpen, setIsOriginOpen] = useState(false);
     const [originSearch, setOriginSearch] = useState('');
     const originRef = useRef(null);
-    
+
     // Custom Dropdown State for Exame
     const [isExamOpen, setIsExamOpen] = useState(false);
     const [examSearch, setExamSearch] = useState('');
     const examRef = useRef(null);
 
-    // Totals
-    const [totalExames, setTotalExames] = useState(0);
+    const fetchExams = useCallback(async () => {
+        try {
+            setExamsLoadError(null);
+            const exams = await laboratorioRelatoriosService.listarExamesFiltro({
+                tenantId: activeTenantId
+            });
+            setBaseExamsList(exams.map(e => ({ id: e.id, code: e.code, name: e.name })));
+        } catch (err) {
+            console.error('Erro ao carregar exames para filtro:', err);
+            setExamsLoadError(err?.message || 'Não foi possível carregar a lista de exames para o filtro.');
+        }
+    }, [activeTenantId]);
 
     useEffect(() => {
-        // Fetch initial exams for dropdown filter
-        const fetchExams = async () => {
-            try {
-                const exams = await laboratorioConfiguracoesService.getExames({ status: 'ativos' });
-                setBaseExamsList(exams.map(e => ({ id: e.id, code: e.code, name: e.name })));
-            } catch (err) {
-                console.error('Erro ao carregar exames:', err);
-            }
-        };
-        fetchExams();
+        if (!authLoading) {
+            fetchExams();
+        }
+    }, [authLoading, fetchExams]);
 
+    useEffect(() => {
         // Isolar a regra de impressão (paisagem) exclusivamente para o ciclo de vida desta tela
         const printStyle = document.createElement('style');
         printStyle.id = 'lab-relatorio-print-style';
@@ -246,158 +166,62 @@ const LaboratorioRelatorios = () => {
         };
     }, []);
 
+    const clearTabResults = (tab) => {
+        if (tab === 'exames') setExamResults([]);
+        else if (tab === 'origem') setOriginResults([]);
+        else if (tab === 'medico') setMedicoResults([]);
+        else setPeriodResults([]);
+    };
+
     const handleBuscar = async () => {
-        if (activeTab === 'exames' && !formFilters.exame) {
+        const currentTab = activeTab;
+        if (currentTab === 'exames' && !formFilters.exame) {
             alert('Selecione um exame para gerar o relatório.');
             return;
         }
 
+        const effectiveFilters = resolveTabFilters(currentTab, formFilters);
+
         setLoading(true);
-        if (activeTab === 'exames') setHasSearchedExam(true);
-        else if (activeTab === 'origem') setHasSearchedOrigin(true);
-        else setHasSearchedPeriod(true);
+        setHasSearchedByTab(prev => ({ ...prev, [currentTab]: true }));
+        setSearchErrors(prev => ({ ...prev, [currentTab]: null }));
+        setAppliedFiltersByTab(prev => ({ ...prev, [currentTab]: effectiveFilters }));
 
         try {
-            let allItems = [];
-            let cursor = 0;
-            let hasMore = true;
-
-            const filtrosAPI = {
-                dataInicial: formFilters.dataInicial, 
-                dataFinal: formFilters.dataFinal,
-                patient_code: activeTab !== 'origem' ? formFilters.codigo : ''
-            };
-            if (formFilters.origem !== 'Todas') {
-                filtrosAPI.attendance_origin = formFilters.origem;
-            }
-
-            // Paginação progressiva
-            while (hasMore) {
-                const res = await laboratorioResultadosService.buscarAtendimentosProgressivos({
-                    filtros: filtrosAPI,
-                    cursor,
-                    limit: 50
-                });
-                
-                if (res.items && res.items.length > 0) {
-                    allItems.push(...res.items);
-                }
-                
-                cursor = res.nextCursor;
-                hasMore = res.hasMore;
-                
-                if (allItems.length > 5000) break; // limite seguro
-            }
-
-            // DEDUPLICAÇÃO por attendance_id para garantir única linha caso a query progressiva traga itens duplicados na borda da paginação
-            const uniqueAttendancesMap = new Map();
-            allItems.forEach(a => {
-                if (!uniqueAttendancesMap.has(a.id)) {
-                    uniqueAttendancesMap.set(a.id, a);
-                }
-            });
-            allItems = Array.from(uniqueAttendancesMap.values());
-
-            let baseExamsForDropdown = [];
-
-            // Fetch Exams for these attendances
-            if (allItems.length > 0) {
-                const CHUNK_SIZE = 50;
-                let examesPorAtendimento = {};
-                
-                for (let i = 0; i < allItems.length; i += CHUNK_SIZE) {
-                    const chunk = allItems.slice(i, i + CHUNK_SIZE).map(a => a.id);
-                    const { data: attendanceExams, error: errExams } = await supabase
-                        .from('lab_attendance_exams')
-                        .select('attendance_id, lab_exams(id, code, name, print_order)')
-                        .in('attendance_id', chunk);
-
-                    if (!errExams && attendanceExams) {
-                        attendanceExams.forEach(ae => {
-                            if (!ae.lab_exams) return;
-                            if (!examesPorAtendimento[ae.attendance_id]) {
-                                examesPorAtendimento[ae.attendance_id] = [];
-                            }
-                            examesPorAtendimento[ae.attendance_id].push({
-                                id: ae.lab_exams.id,
-                                code: ae.lab_exams.code,
-                                name: ae.lab_exams.name,
-                                print_order: ae.lab_exams.print_order || 999
-                            });
-                        });
-                    }
-                }
-
-                // Attach exams to attendances and build the global list of exams present TODAY
-                const globalExamsMap = new Map();
-
-                allItems.forEach(att => {
-                    const examesBrutos = examesPorAtendimento[att.id] || [];
-                    const uniqueExamsMap = new Map();
-                    
-                    examesBrutos.forEach(ex => {
-                        // For the attendance list
-                        if (!uniqueExamsMap.has(ex.code)) {
-                            // HEMO always goes first by tricking print_order
-                            const isHemo = ex.code.toUpperCase() === 'HEMO';
-                            const sortOrder = isHemo ? -999 : ex.print_order;
-                            uniqueExamsMap.set(ex.code, { ...ex, sortOrder });
-                        }
-                        
-                        // For the Global Filter Dropdown
-                        if (!globalExamsMap.has(ex.code)) {
-                            globalExamsMap.set(ex.code, { id: ex.id, code: ex.code, name: ex.name });
-                        }
-                    });
-                    
-                    att.examesBrutos = examesBrutos;
-                    att.examesList = Array.from(uniqueExamsMap.values()).sort((a, b) => a.sortOrder - b.sortOrder);
-                });
-                
-                // Note: baseExamsList is now fetched on mount, we don't overwrite it here
-                // to allow filtering by any registered exam.
-            }
-
-            // Local filter by exam if selected
-            if (formFilters.exame && activeTab !== 'origem') {
-                allItems = allItems.filter(att => 
-                    (att.examesList || []).some(e => e.id === formFilters.exame)
-                );
-            }
-
-            // Sorting: Data -> Código Paciente
-            allItems.sort((a, b) => {
-                const dateA = a.attendance_date || '';
-                const dateB = b.attendance_date || '';
-                if (dateA !== dateB) return dateB.localeCompare(dateA);
-                const codeA = a.pacienteCodigo || '';
-                const codeB = b.pacienteCodigo || '';
-                return codeA.localeCompare(codeB);
+            const allItems = await laboratorioRelatoriosService.buscarAtendimentosRelatorio({
+                filtros: effectiveFilters,
+                tenantId: activeTenantId
             });
 
-            if (activeTab === 'exames') {
+            if (currentTab === 'exames') {
                 setExamResults(allItems);
-            } else if (activeTab === 'origem') {
+            } else if (currentTab === 'origem') {
                 setOriginResults(allItems);
-            } else if (activeTab === 'medico') {
+            } else if (currentTab === 'medico') {
                 setMedicoResults(allItems);
             } else {
                 setPeriodResults(allItems);
-                
-                // Recalculate exams total after filtering
-                let distinctTotal = 0;
-                allItems.forEach(a => distinctTotal += (a.examesList?.length || 0));
-                setTotalExames(distinctTotal);
             }
         } catch (error) {
             console.error('Erro ao buscar relatórios:', error);
+            clearTabResults(currentTab);
+            setSearchErrors(prev => ({
+                ...prev,
+                [currentTab]: error?.message || 'Não foi possível consultar os dados do relatório. Tente novamente.'
+            }));
         } finally {
             setLoading(false);
         }
     };
 
+    const hasPrintableOrExportableData = !loading && !currentError && (
+        activeTab === 'origem'
+            ? originReportData.length > 0
+            : (activeTab === 'medico' ? medicoReportData.length > 0 : attendancesToRender.length > 0)
+    );
+
     const handleExportExcel = async () => {
-        if ((activeTab === 'origem' && originReportData.length === 0) || (activeTab === 'medico' && medicoReportData.length === 0) || (activeTab !== 'origem' && activeTab !== 'medico' && attendancesToRender.length === 0)) return;
+        if (!hasPrintableOrExportableData) return;
         
         const workbook = new ExcelJS.Workbook();
         const worksheet = workbook.addWorksheet('Relatorio', {
@@ -436,7 +260,7 @@ const LaboratorioRelatorios = () => {
         worksheet.getRow(2).height = 20;
         worksheet.getRow(3).height = 20;
         
-        const lastCol = activeTab === 'origem' || activeTab === 'medico' ? 'E' : 'E';
+        const lastCol = 'E';
         worksheet.mergeCells(`A1:${lastCol}1`);
         const title1 = worksheet.getCell('A1');
         title1.value = 'PREFEITURA DE BEZERROS';
@@ -488,14 +312,15 @@ const LaboratorioRelatorios = () => {
 
         worksheet.addRow([]); // Espaço
 
-        // Filtros
+        // Filtros (utilizando apenas os filtros efetivos da aba ativa)
         worksheet.mergeCells(`A4:${lastCol}4`);
         const filterCell = worksheet.getCell('A4');
-        const filterText = activeTab === 'origem' 
-            ? `Período: ${formatDataToBR(formFilters.dataInicial)} a ${formatDataToBR(formFilters.dataFinal)} | Origem: ${formFilters.origem}`
-            : (activeTab === 'medico' 
-                ? `Período: ${formatDataToBR(formFilters.dataInicial)} a ${formatDataToBR(formFilters.dataFinal)}`
-                : `Data Incial: ${formatDataToBR(formFilters.dataInicial)} | Data Final: ${formatDataToBR(formFilters.dataFinal)} | Código: ${formFilters.codigo || 'Todos'} | Origem: ${formFilters.origem} | Exame: ${formFilters.exame ? baseExamsList.find(e=>e.id===formFilters.exame)?.code : 'Todos'}`);
+        const appliedExamCode = activeAppliedFilters.exam_id
+            ? (baseExamsList.find(e => e.id === activeAppliedFilters.exam_id)?.code || activeAppliedFilters.exam_id)
+            : 'Todos';
+        const filterText = activeTab === 'origem' || activeTab === 'medico'
+            ? `Período: ${formatDataToBR(activeAppliedFilters.dataInicial)} a ${formatDataToBR(activeAppliedFilters.dataFinal)} | Origem: ${activeAppliedFilters.origem}`
+            : `Data Incial: ${formatDataToBR(activeAppliedFilters.dataInicial)} | Data Final: ${formatDataToBR(activeAppliedFilters.dataFinal)} | Código: ${activeAppliedFilters.patient_code || 'Todos'} | Origem: ${activeAppliedFilters.origem} | Exame: ${appliedExamCode}`;
         filterCell.value = filterText;
         filterCell.font = { name: 'Arial', size: 10, italic: true };
         
@@ -505,7 +330,7 @@ const LaboratorioRelatorios = () => {
         summaryCell.value = activeTab === 'origem' 
             ? `${totalExamesOrigem} exames encontrados | ${originReportData.length} tipos de exame | ${distinctPatientsOrigem} pacientes distintos` 
             : (activeTab === 'medico' 
-                ? `${medicoReportData.reduce((acc, curr) => acc + curr.quantidade, 0)} exames vinculados | ${new Set(medicoReportData.map(m=>m.medico)).size} médicos distintos`
+                ? `${totalExamesMedico} exames vinculados | ${distinctMedicosCount} médicos distintos`
                 : `${attendancesToRender.length} registros | ${activeTab === 'exames' ? distinctPatientsCount + ' pacientes' : totalExames + ' exames vinculados'}`);
         summaryCell.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FF1D4ED8' } };
         
@@ -616,6 +441,7 @@ const LaboratorioRelatorios = () => {
     };
 
     const handlePrint = () => {
+        if (!hasPrintableOrExportableData) return;
         window.print();
     };
 
@@ -631,6 +457,14 @@ const LaboratorioRelatorios = () => {
         normalizeString(e.code).includes(normalizeString(examSearch)) || 
         normalizeString(e.name).includes(normalizeString(examSearch))
     );
+
+    const tableColSpan = activeTab === 'origem' || activeTab === 'medico'
+        ? 5
+        : (activeTab === 'exames' ? 7 : 6);
+
+    const isCurrentTabEmpty = activeTab === 'origem'
+        ? originReportData.length === 0
+        : (activeTab === 'medico' ? medicoReportData.length === 0 : attendancesToRender.length === 0);
 
     return (
         <div className="lab-rel-container">
@@ -649,24 +483,31 @@ const LaboratorioRelatorios = () => {
                         <h2 style={{ textAlign: 'center', margin: '0 0 4px 0' }}>PREFEITURA DE BEZERROS</h2>
                         <h3 style={{ textAlign: 'center', margin: '0 0 4px 0' }}>LABORATÓRIO</h3>
                         <h4 style={{ textAlign: 'center', margin: 0 }}>
-                            {activeTab === 'origem' ? 'RELATÓRIO TOTAL DE EXAMES POR ORIGEM' : 'RELATÓRIO DE ATENDIMENTOS'}
+                            {activeTab === 'origem'
+                                ? 'RELATÓRIO TOTAL DE EXAMES POR ORIGEM'
+                                : (activeTab === 'medico' ? 'EXAMES SOLICITADOS POR MÉDICO' : 'RELATÓRIO DE ATENDIMENTOS')}
                         </h4>
                     </div>
                     <div></div> {/* Espaço vazio para manter os títulos perfeitamente centralizados na página */}
                 </div>
                 
-                {activeTab === 'origem' ? (
+                {activeTab === 'origem' || activeTab === 'medico' ? (
                     <div className="print-filters" style={{ display: 'flex', justifyContent: 'flex-start', gap: '10px' }}>
-                        <p><strong>Período:</strong> {formatDataToBR(formFilters.dataInicial)} a {formatDataToBR(formFilters.dataFinal)}</p>
-                        <p><strong>Origem:</strong> {formFilters.origem}</p>
+                        <p><strong>Período:</strong> {formatDataToBR(activeAppliedFilters.dataInicial)} a {formatDataToBR(activeAppliedFilters.dataFinal)}</p>
+                        <p><strong>Origem:</strong> {activeAppliedFilters.origem}</p>
                     </div>
                 ) : (
                     <div className="print-filters" style={{ display: 'flex', justifyContent: 'flex-start', gap: '10px' }}>
-                        <p><strong>De:</strong> {formatDataToBR(formFilters.dataInicial)}</p>
-                        <p><strong>Até:</strong> {formatDataToBR(formFilters.dataFinal)}</p>
-                        {formFilters.codigo && <p><strong>Código:</strong> {formFilters.codigo}</p>}
-                        {formFilters.origem !== 'Todas' && <p><strong>Origem:</strong> {formFilters.origem}</p>}
-                        {formFilters.exame && <p><strong>Exame:</strong> {baseExamsList.find(e=>e.id===formFilters.exame)?.code || formFilters.exame}</p>}
+                        <p><strong>De:</strong> {formatDataToBR(activeAppliedFilters.dataInicial)}</p>
+                        <p><strong>Até:</strong> {formatDataToBR(activeAppliedFilters.dataFinal)}</p>
+                        {activeAppliedFilters.patient_code && <p><strong>Código:</strong> {activeAppliedFilters.patient_code}</p>}
+                        {activeAppliedFilters.origem !== 'Todas' && <p><strong>Origem:</strong> {activeAppliedFilters.origem}</p>}
+                        {activeAppliedFilters.exam_id && (
+                            <p>
+                                <strong>Exame:</strong>{' '}
+                                {baseExamsList.find(e => e.id === activeAppliedFilters.exam_id)?.code || activeAppliedFilters.exam_id}
+                            </p>
+                        )}
                     </div>
                 )}
 
@@ -674,7 +515,7 @@ const LaboratorioRelatorios = () => {
                     {activeTab === 'origem' ? (
                         <><strong>{totalExamesOrigem}</strong> exames encontrados | <strong>{originReportData.length}</strong> tipos de exame | <strong>{distinctPatientsOrigem}</strong> pacientes distintos</>
                     ) : activeTab === 'medico' ? (
-                        <><strong>{medicoReportData.reduce((acc, curr) => acc + curr.quantidade, 0)}</strong> exames vinculados | <strong>{new Set(medicoReportData.map(m=>m.medico)).size}</strong> médicos distintos</>
+                        <><strong>{totalExamesMedico}</strong> exames vinculados | <strong>{distinctMedicosCount}</strong> médicos distintos</>
                     ) : (
                         <><strong>{attendancesToRender.length}</strong> registros encontrados | <strong>{activeTab === 'exames' ? distinctPatientsCount + ' pacientes distintos' : totalExames + ' exames vinculados'}</strong></>
                     )}
@@ -712,7 +553,7 @@ const LaboratorioRelatorios = () => {
                     <tbody>
                         {activeTab === 'origem' ? (
                             <>
-                                {originReportData.map((item, idx) => (
+                                {originReportData.map((item) => (
                                     <tr key={item.exame}>
                                         <td>{item.codigo_bpa}</td>
                                         <td>{item.exame}</td>
@@ -728,7 +569,7 @@ const LaboratorioRelatorios = () => {
                             </>
                         ) : activeTab === 'medico' ? (
                             <>
-                                {medicoReportData.map((item, idx) => (
+                                {medicoReportData.map((item) => (
                                     <tr key={item.medico + item.crm + item.codigo}>
                                         <td>{item.medico}</td>
                                         <td>{item.crm}</td>
@@ -739,7 +580,7 @@ const LaboratorioRelatorios = () => {
                                 ))}
                             </>
                         ) : (
-                            attendancesToRender.map((att, idx) => {
+                            attendancesToRender.map((att) => {
                                 const dataFormatada = formatDataToBR(att.attendance_date);
                                 const examesStr = (att.examesList || []).map(ex => ex.code).join(', ');
                                 return (
@@ -770,10 +611,10 @@ const LaboratorioRelatorios = () => {
                         <p className="lab-subtitle">Consultas e exportação dos atendimentos realizados pelo laboratório</p>
                     </div>
                     <div className="lab-header-actions" style={{ display: 'flex', gap: '0.75rem' }}>
-                        <button className="lab-btn lab-btn-outline" onClick={handlePrint} disabled={activeTab === 'origem' ? originReportData.length === 0 : (activeTab === 'medico' ? medicoReportData.length === 0 : attendances.length === 0)}>
+                        <button className="lab-btn lab-btn-outline" onClick={handlePrint} disabled={!hasPrintableOrExportableData}>
                             <Printer size={16} /> Imprimir
                         </button>
-                        <button className="lab-btn lab-btn-success" onClick={handleExportExcel} disabled={activeTab === 'origem' ? originReportData.length === 0 : (activeTab === 'medico' ? medicoReportData.length === 0 : attendances.length === 0)}>
+                        <button className="lab-btn lab-btn-success" onClick={handleExportExcel} disabled={!hasPrintableOrExportableData}>
                             <Download size={16} /> Excel
                         </button>
                     </div>
@@ -821,6 +662,47 @@ const LaboratorioRelatorios = () => {
                     <Search size={18} />
                     <h3 style={{ fontSize: '1rem', fontWeight: '700', margin: 0 }}>Filtros do relatório</h3>
                 </div>
+
+                {examsLoadError && activeTab !== 'origem' && activeTab !== 'medico' && (
+                    <div
+                        role="alert"
+                        style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '0.75rem',
+                            background: '#fef2f2',
+                            border: '1px solid #fecaca',
+                            color: '#b91c1c',
+                            padding: '0.65rem 1rem',
+                            borderRadius: '8px',
+                            marginBottom: '1rem',
+                            fontSize: '0.875rem'
+                        }}
+                    >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                            <AlertCircle size={18} />
+                            <span>{examsLoadError}</span>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={fetchExams}
+                            style={{
+                                background: '#ffffff',
+                                border: '1px solid #fca5a5',
+                                color: '#b91c1c',
+                                borderRadius: '6px',
+                                padding: '0.25rem 0.75rem',
+                                fontWeight: '600',
+                                cursor: 'pointer',
+                                whiteSpace: 'nowrap'
+                            }}
+                        >
+                            Tentar novamente
+                        </button>
+                    </div>
+                )}
+
                 <div className="lab-rel-filters-grid" style={{ gridTemplateColumns: activeTab === 'origem' || activeTab === 'medico' ? 'minmax(180px, 1.2fr) minmax(180px, 1.2fr) minmax(220px, 2fr) 150px' : 'minmax(140px, 1.2fr) minmax(140px, 1.2fr) minmax(120px, 1fr) minmax(180px, 1.5fr) minmax(180px, 1.5fr) 130px', alignItems: 'end' }}>
 
                     <div className="lab-filter-item">
@@ -933,7 +815,7 @@ const LaboratorioRelatorios = () => {
                         <button 
                             className="lab-btn lab-btn-primary" 
                             onClick={handleBuscar}
-                            disabled={loading}
+                            disabled={loading || authLoading}
                         >
                             {loading ? <span className="lab-spinner" style={{width: 16, height: 16, border: '2px solid rgba(255,255,255,0.3)', borderTopColor: '#fff', borderRadius: '50%', display: 'inline-block', animation: 'spin 1s linear infinite', marginRight: 6}}></span> : <Search size={16} />}
                             {loading ? 'Buscando...' : 'Buscar'}
@@ -942,8 +824,52 @@ const LaboratorioRelatorios = () => {
                 </div>
             </div>
 
-            {/* Resumo Real */}
-            {hasSearched && !loading && (
+            {/* Alerta explícito de erro de consulta (nunca mascarado como zero registros) */}
+            {!loading && currentError && (
+                <div
+                    role="alert"
+                    style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '1rem',
+                        background: '#fef2f2',
+                        border: '1px solid #fecaca',
+                        color: '#991b1b',
+                        padding: '0.85rem 1.25rem',
+                        borderRadius: '10px',
+                        marginBottom: '1.5rem'
+                    }}
+                >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+                        <AlertCircle size={20} color="#dc2626" style={{ flexShrink: 0 }} />
+                        <div>
+                            <div style={{ fontWeight: '700', fontSize: '0.9rem' }}>Falha ao consultar o relatório</div>
+                            <div style={{ fontSize: '0.85rem', color: '#b91c1c' }}>{currentError}</div>
+                        </div>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={handleBuscar}
+                        style={{
+                            background: '#ffffff',
+                            border: '1px solid #fca5a5',
+                            color: '#b91c1c',
+                            borderRadius: '8px',
+                            padding: '0.4rem 0.9rem',
+                            fontSize: '0.85rem',
+                            fontWeight: '600',
+                            cursor: 'pointer',
+                            whiteSpace: 'nowrap'
+                        }}
+                    >
+                        Tentar novamente
+                    </button>
+                </div>
+            )}
+
+            {/* Resumo Real (exibido apenas quando a consulta concluiu sem erro) */}
+            {hasSearched && !loading && !currentError && (
                 <div style={{ display: 'flex', gap: '1rem', marginBottom: '1.5rem' }}>
                     {activeTab === 'origem' ? (
                         <>
@@ -960,10 +886,10 @@ const LaboratorioRelatorios = () => {
                     ) : activeTab === 'medico' ? (
                         <>
                             <div style={{ background: '#eff6ff', color: '#1d4ed8', padding: '0.4rem 1rem', borderRadius: '999px', fontSize: '0.85rem', fontWeight: '600' }}>
-                                {medicoReportData.reduce((acc, curr) => acc + curr.quantidade, 0).toLocaleString('pt-BR')} exame{medicoReportData.reduce((acc, curr) => acc + curr.quantidade, 0) !== 1 ? 's' : ''} vinculado{medicoReportData.reduce((acc, curr) => acc + curr.quantidade, 0) !== 1 ? 's' : ''}
+                                {totalExamesMedico.toLocaleString('pt-BR')} exame{totalExamesMedico !== 1 ? 's' : ''} vinculado{totalExamesMedico !== 1 ? 's' : ''}
                             </div>
                             <div style={{ background: '#f8fafc', color: '#475569', border: '1px solid #e2e8f0', padding: '0.4rem 1rem', borderRadius: '999px', fontSize: '0.85rem', fontWeight: '600' }}>
-                                {new Set(medicoReportData.map(m=>m.medico)).size.toLocaleString('pt-BR')} médico{new Set(medicoReportData.map(m=>m.medico)).size !== 1 ? 's' : ''} distinto{new Set(medicoReportData.map(m=>m.medico)).size !== 1 ? 's' : ''}
+                                {distinctMedicosCount.toLocaleString('pt-BR')} médico{distinctMedicosCount !== 1 ? 's' : ''} distinto{distinctMedicosCount !== 1 ? 's' : ''}
                             </div>
                         </>
                     ) : (
@@ -993,9 +919,9 @@ const LaboratorioRelatorios = () => {
                                     : (activeTab === 'medico' ? 'Exames filtrados por médico solicitante e CRM.' : 'Pacientes atendidos e exames vinculados aos filtros selecionados.')}
                             </p>
                         </div>
-                        {hasSearched && !loading && activeTab !== 'origem' && (
+                        {hasSearched && !loading && !currentError && activeTab !== 'origem' && (
                             <span style={{ fontSize: '0.9rem', color: '#64748b', fontWeight: '600' }}>
-                                {attendancesToRender.length} registros
+                                {activeTab === 'medico' ? medicoReportData.length : attendancesToRender.length} registros
                             </span>
                         )}
                     </div>
@@ -1036,16 +962,26 @@ const LaboratorioRelatorios = () => {
                                 <tbody>
                                     {loading ? (
                                         <tr>
-                                            <td colSpan={activeTab === 'origem' ? 5 : (activeTab === 'exames' ? 7 : 6)} style={{ textAlign: 'center', padding: '3rem' }}>
+                                            <td colSpan={tableColSpan} style={{ textAlign: 'center', padding: '3rem' }}>
                                                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.5rem', color: '#64748b' }}>
                                                     <span className="lab-spinner" style={{width: 24, height: 24, border: '3px solid rgba(59,130,246,0.2)', borderTopColor: '#3b82f6', borderRadius: '50%', animation: 'spin 1s linear infinite'}}></span>
                                                     <span>Carregando dados...</span>
                                                 </div>
                                             </td>
                                         </tr>
-                                    ) : hasSearched && ((activeTab === 'origem' && originReportData.length === 0) || (activeTab === 'medico' && medicoReportData.length === 0) || (activeTab !== 'origem' && activeTab !== 'medico' && attendancesToRender.length === 0)) ? (
+                                    ) : currentError ? (
                                         <tr>
-                                            <td colSpan={activeTab === 'origem' ? 5 : (activeTab === 'medico' ? 5 : (activeTab === 'exames' ? 7 : 6))} style={{ textAlign: 'center', padding: '4rem', color: '#64748b' }}>
+                                            <td colSpan={tableColSpan} style={{ textAlign: 'center', padding: '4rem', color: '#991b1b' }}>
+                                                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.75rem' }}>
+                                                    <AlertCircle size={32} color="#dc2626" />
+                                                    <span style={{ fontSize: '1rem', fontWeight: '600' }}>Não foi possível carregar os dados do relatório.</span>
+                                                    <span style={{ fontSize: '0.9rem', color: '#b91c1c', maxWidth: '640px' }}>{currentError}</span>
+                                                </div>
+                                            </td>
+                                        </tr>
+                                    ) : hasSearched && isCurrentTabEmpty ? (
+                                        <tr>
+                                            <td colSpan={tableColSpan} style={{ textAlign: 'center', padding: '4rem', color: '#64748b' }}>
                                                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.75rem' }}>
                                                     <AlertCircle size={32} color="#94a3b8" />
                                                     <span style={{ fontSize: '1rem', fontWeight: '500' }}>Nenhum resultado encontrado.</span>
@@ -1123,7 +1059,7 @@ const LaboratorioRelatorios = () => {
                                         )
                                     ) : (
                                         <tr>
-                                            <td colSpan="7" style={{ textAlign: 'center', padding: '4rem', color: '#64748b' }}>
+                                            <td colSpan={tableColSpan} style={{ textAlign: 'center', padding: '4rem', color: '#64748b' }}>
                                                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.75rem' }}>
                                                     <Search size={32} color="#94a3b8" />
                                                     <span style={{ fontSize: '1rem', fontWeight: '500' }}>
