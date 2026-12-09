@@ -14,7 +14,7 @@ const TOAST_MSGS = {
 };
 
 const FarmaciaLayoutInner = () => {
-    const { openModal, setOpenModal, atualizarEstoque, triggerDataRefresh } = useFarmacia();
+    const { openModal, setOpenModal, setIsSubmittingMovement, atualizarEstoque, triggerDataRefresh } = useFarmacia();
     const location = useLocation();
     const navigate = useNavigate();
     const [toast, setToast] = useState(null);
@@ -25,6 +25,13 @@ const FarmaciaLayoutInner = () => {
             navigate(location.pathname, { replace: true, state: {} });
         }
     }, [location.state, location.pathname, navigate, setOpenModal]);
+
+    useEffect(() => {
+        return () => {
+            setOpenModal(null);
+            setIsSubmittingMovement(false);
+        };
+    }, [setOpenModal, setIsSubmittingMovement]);
 
     const isDashboard = location.pathname === '/farmacia' || location.pathname === '/farmacia/';
 

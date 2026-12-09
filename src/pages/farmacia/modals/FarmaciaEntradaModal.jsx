@@ -10,10 +10,11 @@ import CadastroRapidoItemModal from './CadastroRapidoItemModal';
 import { supabase } from '../../../lib/supabase';
 import '../FarmaciaModal.css';
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const def = { quantidade: '', lote: '', validade: '', documento: '', observacao: '' };
 
 const FarmaciaEntradaModal = ({ isOpen, onClose }) => {
-    const { unidadeAtiva, isUnitResolved, registrarEntrada } = useFarmacia();
+    const { unidadeAtiva, isUnitResolved, registrarEntrada, setIsSubmittingMovement } = useFarmacia();
     const { tenantId } = useTenant();
     const { tenantLink, isSuperAdmin } = useAuth();
     const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
@@ -83,7 +84,8 @@ const FarmaciaEntradaModal = ({ isOpen, onClose }) => {
         }
 
         // Bloqueia gravação se a unidade ainda não foi resolvida ou não existe
-        if (!isUnitResolved || !unidadeAtiva?.id) {
+        const activeUnitId = unidadeAtiva?.id;
+        if (!isUnitResolved || !activeUnitId || !UUID_REGEX.test(activeUnitId)) {
             setErrors({ submit: 'Unidade ativa não identificada. Verifique seu perfil de acesso.' });
             return;
         }
@@ -106,6 +108,7 @@ const FarmaciaEntradaModal = ({ isOpen, onClose }) => {
         if (isSaving) return;
         
         setIsSaving(true);
+        setIsSubmittingMovement(true);
         try {
             // 1. Contexto do Usuário
             const { data: authData } = await supabase.auth.getUser();
@@ -119,7 +122,7 @@ const FarmaciaEntradaModal = ({ isOpen, onClose }) => {
             // Usa o UUID real da unidade resolvida no contexto — sem busca por label
             const { data: unitData } = await supabase.from('units')
                 .select('id, secretariat_id')
-                .eq('id', unidadeAtiva.id)
+                .eq('id', activeUnitId)
                 .single();
 
             let targetSecretariatId = unitData?.secretariat_id;
@@ -158,7 +161,6 @@ const FarmaciaEntradaModal = ({ isOpen, onClose }) => {
                     
                     if (errBatch) {
                         setErrors({ submit: 'Falha ao registrar identificação do lote: ' + errBatch.message });
-                        setIsSaving(false);
                         return;
                     }
                     targetBatchId = newBatch.id;
@@ -197,7 +199,8 @@ const FarmaciaEntradaModal = ({ isOpen, onClose }) => {
             console.error('Erro ao registrar entrada:', e);
             setErrors({ submit: 'Ocorreu um erro inesperado ao processar os dados.' });
         } finally {
-            setIsSaving(false); // only reached if error because onClose true unmounts/resets
+            setIsSaving(false);
+            setIsSubmittingMovement(false);
         }
     };
 

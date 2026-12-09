@@ -6,6 +6,7 @@ import { AuthProvider } from './context/AuthContext';
 import ProtectedRoute from './components/auth/ProtectedRoute';
 import ScrollToTop from './components/ScrollToTop';
 import { ComprasProvider } from './context/ComprasContext';
+import { FarmaciaProvider } from './pages/farmacia/FarmaciaContext';
 
 import Login from './pages/auth/Login';
 import AcessoNegado from './pages/auth/AcessoNegado';
@@ -89,6 +90,7 @@ function App() {
       <AuthProvider>
         <TenantProvider>
           <ComprasProvider>
+            <FarmaciaProvider>
             <Routes>
               <Route path="/login" element={<Login />} />
               <Route path="/acesso-negado" element={<AcessoNegado />} />
@@ -185,6 +187,7 @@ function App() {
                 
             </Route>
           </Routes>
+            </FarmaciaProvider>
           </ComprasProvider>
         </TenantProvider>
       </AuthProvider>

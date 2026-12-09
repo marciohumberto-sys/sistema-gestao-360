@@ -9,8 +9,10 @@ import FarmaciaAlertModal from '../components/FarmaciaAlertModal';
 import { supabase } from '../../../lib/supabase';
 import '../FarmaciaModal.css';
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const FarmaciaSaidaModal = ({ isOpen, onClose }) => {
-    const { unidadeAtiva, isUnitResolved } = useFarmacia();
+    const { unidadeAtiva, isUnitResolved, setIsSubmittingMovement } = useFarmacia();
     const { tenantId } = useTenant();
     const { tenantLink, isSuperAdmin } = useAuth();
     const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
@@ -110,7 +112,8 @@ const FarmaciaSaidaModal = ({ isOpen, onClose }) => {
         }
 
         // Bloqueia gravação se a unidade ainda não foi resolvida ou não existe
-        if (!isUnitResolved || !unidadeAtiva?.id) {
+        const activeUnitId = unidadeAtiva?.id;
+        if (!isUnitResolved || !activeUnitId || !UUID_REGEX.test(activeUnitId)) {
             setErrors({ submit: 'Unidade ativa não identificada. Verifique seu perfil de acesso.' });
             return;
         }
@@ -128,6 +131,7 @@ const FarmaciaSaidaModal = ({ isOpen, onClose }) => {
 
         if (isSaving || isFetchingBalance) return;
         setIsSaving(true);
+        setIsSubmittingMovement(true);
 
         try {
             // Contexto do Usuário
@@ -142,7 +146,7 @@ const FarmaciaSaidaModal = ({ isOpen, onClose }) => {
             // Usa UUID direto — sem busca por label
             const { data: unitData } = await supabase.from('units')
                 .select('id, secretariat_id')
-                .eq('id', unidadeAtiva.id)
+                .eq('id', activeUnitId)
                 .single();
 
             let targetSecretariatId = unitData?.secretariat_id;
@@ -186,6 +190,7 @@ const FarmaciaSaidaModal = ({ isOpen, onClose }) => {
             setErrors({ submit: 'Ocorreu um erro ao registrar a dispensação.' });
         } finally {
             setIsSaving(false);
+            setIsSubmittingMovement(false);
         }
     };
 

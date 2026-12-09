@@ -1,6 +1,7 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import { mockEstoqueItems } from '../../mocks/farmaciaMocks';
 import { useAuth } from '../../context/AuthContext';
+import { useTenant } from '../../context/TenantContext';
 import { supabase } from '../../lib/supabase';
 
 const FarmaciaContext = createContext(null);
@@ -11,23 +12,53 @@ const FarmaciaContext = createContext(null);
  */
 export const isMultiUnitFarmacia = (isSuperAdmin, farmaciaScopes) => {
     if (isSuperAdmin) return true;
-    const uniqueUnitIds = [...new Set(farmaciaScopes.map(s => s.unit_id).filter(Boolean))];
+    const uniqueUnitIds = [...new Set((farmaciaScopes || []).map(s => s.unit_id).filter(Boolean))];
     return uniqueUnitIds.length > 1;
 };
 
-export const FarmaciaProvider = ({ children }) => {
-    const { scopes, isSuperAdmin } = useAuth();
+const buildUnitStorageKey = (tenantId, userId) =>
+    tenantId && userId ? `farmacia_unidade_ativa:${tenantId}:${userId}` : null;
+
+const FarmaciaProviderInner = ({ children }) => {
+    const { authUser, tenantLink, scopes, accessibleModules, isSuperAdmin, loading: authLoading } = useAuth();
+    const { tenantId } = useTenant();
 
     // null = não resolvido ainda; { id, label } = unidade do usuário logado
-    const [unidadeAtiva, setUnidadeAtiva] = useState(null);
+    const [unidadeAtiva, setUnidadeAtivaState] = useState(null);
     // Lista de unidades disponíveis para o usuário (1 item para escopo fixo, N para multiunidade)
     const [unidades, setUnidades] = useState([]);
     // true quando a resolução terminou (com ou sem resultado)
     const [isUnitResolved, setIsUnitResolved] = useState(false);
 
     const [openModal, setOpenModal] = useState(null);
+    const [isSubmittingMovement, setIsSubmittingMovement] = useState(false);
     const [dataRefreshKey, setDataRefreshKey] = useState(0);
     const triggerDataRefresh = () => setDataRefreshKey(prev => prev + 1);
+
+    const effectiveTenantId = tenantLink?.tenant_id || tenantId || null;
+    const isMovementInProgress = Boolean(openModal) || isSubmittingMovement;
+
+    const farmaciaScopes = (scopes || []).filter(s =>
+        s.module_key?.toLowerCase() === 'farmacia' && s.unit_id
+    );
+    const podeTrocarUnidade =
+        isUnitResolved &&
+        isMultiUnitFarmacia(isSuperAdmin, farmaciaScopes) &&
+        unidades.length > 1;
+
+    // Refs para leitura síncrona consistente durante trocas e atualizações de sessão
+    const unidadeAtivaRef = useRef(null);
+    const unidadesRef = useRef([]);
+    const isMovementInProgressRef = useRef(false);
+    const podeTrocarUnidadeRef = useRef(false);
+    const storageKeyRef = useRef(null);
+    const activeOwnerKeyRef = useRef(null);
+
+    unidadeAtivaRef.current = unidadeAtiva;
+    unidadesRef.current = unidades;
+    isMovementInProgressRef.current = isMovementInProgress;
+    podeTrocarUnidadeRef.current = podeTrocarUnidade;
+    storageKeyRef.current = buildUnitStorageKey(effectiveTenantId, authUser?.id);
 
     // Cópia mutável do estoque para feedback visual em tempo real (mock only)
     const [estoqueLocal, setEstoqueLocal] = useState(
@@ -38,58 +69,169 @@ export const FarmaciaProvider = ({ children }) => {
     const [entradasLocal, setEntradasLocal] = useState([]);
     const [lastAddedId, setLastAddedId] = useState(null);
 
+    const setUnidadeAtiva = useCallback((targetUnit) => {
+        if (isMovementInProgressRef.current) {
+            console.warn('[Farmácia] Troca de unidade bloqueada: há uma movimentação em andamento.');
+            return false;
+        }
+
+        if (!podeTrocarUnidadeRef.current) {
+            console.warn('[Farmácia] Troca de unidade bloqueada: usuário sem permissão multiunidade.');
+            return false;
+        }
+
+        const targetId = typeof targetUnit === 'string' ? targetUnit : targetUnit?.id;
+        if (!targetId) return false;
+
+        const validUnit = unidadesRef.current.find(u => u.id === targetId);
+        if (!validUnit) {
+            console.warn('[Farmácia] Tentativa de selecionar unidade não autorizada ignorada.');
+            return false;
+        }
+
+        setUnidadeAtivaState(validUnit);
+        unidadeAtivaRef.current = validUnit;
+
+        if (storageKeyRef.current) {
+            try {
+                sessionStorage.setItem(storageKeyRef.current, validUnit.id);
+            } catch (_) {}
+        }
+
+        return true;
+    }, []);
+
     // =====================================================================
     // Resolução da unidade ativa a partir do scope real do usuário logado
     // =====================================================================
     useEffect(() => {
-        // Aguarda o AuthContext terminar de carregar os scopes
-        // scopes === undefined significa que ainda não foi populado
-        if (scopes === undefined) return;
+        if (authLoading || scopes === undefined) return;
+
+        let cancelled = false;
 
         const resolveUnit = async () => {
+            if (!authUser) {
+                activeOwnerKeyRef.current = null;
+                unidadeAtivaRef.current = null;
+                setUnidades([]);
+                setUnidadeAtivaState(null);
+                setIsUnitResolved(false);
+                return;
+            }
+
+            if (tenantLink && tenantId && tenantLink.tenant_id !== tenantId) {
+                console.warn('[Farmácia] Divergência de tenant detectada.');
+                setUnidades([]);
+                setUnidadeAtivaState(null);
+                setIsUnitResolved(true);
+                return;
+            }
+
+            const scopedFarmacia = (scopes || []).filter(s =>
+                s.module_key?.toLowerCase() === 'farmacia' && s.unit_id
+            );
+            const hasFarmaciaAccess =
+                isSuperAdmin ||
+                (accessibleModules || []).includes('FARMACIA') ||
+                scopedFarmacia.length > 0;
+
+            if (!hasFarmaciaAccess) {
+                setUnidades([]);
+                setUnidadeAtivaState(null);
+                setIsUnitResolved(true);
+                return;
+            }
+
+            const storageKey = buildUnitStorageKey(effectiveTenantId, authUser.id);
+            const currentOwnerKey = `${effectiveTenantId || 'no-tenant'}:${authUser.id}`;
+            const isSameOwner = activeOwnerKeyRef.current === currentOwnerKey;
+            activeOwnerKeyRef.current = currentOwnerKey;
+
+            const selectPreservedOrDefaultUnit = (unidadesDisponiveis) => {
+                if (unidadesDisponiveis.length === 0) return null;
+                if (unidadesDisponiveis.length === 1) return unidadesDisponiveis[0];
+
+                const currentId = isSameOwner ? (unidadeAtivaRef.current?.id || null) : null;
+                if (currentId) {
+                    const currentMatch = unidadesDisponiveis.find(u => u.id === currentId);
+                    if (currentMatch) return currentMatch;
+                }
+
+                if (storageKey) {
+                    try {
+                        const savedId = sessionStorage.getItem(storageKey);
+                        if (savedId) {
+                            const savedMatch = unidadesDisponiveis.find(u => u.id === savedId);
+                            if (savedMatch) return savedMatch;
+                        }
+                    } catch (_) {}
+                }
+
+                return unidadesDisponiveis[0];
+            };
+
             try {
                 if (isSuperAdmin) {
-                    // SUPERADMIN: acessa todas as unidades do tenant
-                    const { data: allUnits } = await supabase
+                    let allowedSecIds = null;
+                    if (effectiveTenantId) {
+                        const { data: secRows } = await supabase
+                            .from('secretariats')
+                            .select('id')
+                            .eq('tenant_id', effectiveTenantId);
+                        if (secRows && secRows.length > 0) {
+                            allowedSecIds = new Set(secRows.map(s => s.id));
+                        }
+                    }
+
+                    const { data: allUnits, error: allUnitsError } = await supabase
                         .from('units')
-                        .select('id, name')
+                        .select('id, name, secretariat_id')
                         .order('name');
 
-                    const unidadesDisponiveis = (allUnits || []).map(u => ({
+                    if (allUnitsError) throw allUnitsError;
+                    if (cancelled) return;
+
+                    const filteredUnits = allowedSecIds
+                        ? (allUnits || []).filter(u => !u.secretariat_id || allowedSecIds.has(u.secretariat_id))
+                        : (allUnits || []);
+
+                    const unidadesDisponiveis = filteredUnits.map(u => ({
                         id: u.id,
                         label: u.name
                     }));
+
+                    const chosenUnit = selectPreservedOrDefaultUnit(unidadesDisponiveis);
                     setUnidades(unidadesDisponiveis);
-                    // SUPERADMIN inicia com a primeira unidade disponível para navegação
-                    setUnidadeAtiva(unidadesDisponiveis[0] || null);
-                    setIsUnitResolved(true);
+                    setUnidadeAtivaState(chosenUnit);
+                    if (storageKey) {
+                        try {
+                            if (chosenUnit?.id) sessionStorage.setItem(storageKey, chosenUnit.id);
+                            else sessionStorage.removeItem(storageKey);
+                        } catch (_) {}
+                    }
                     return;
                 }
 
-                // Filtra escopos do módulo Farmácia de forma robusta (case-insensitive)
-                const farmaciaScopes = (scopes || []).filter(s =>
-                    s.module_key?.toLowerCase() === 'farmacia' && s.unit_id
-                );
-
-                if (farmaciaScopes.length === 0) {
-                    // Usuário sem escopo de unidade na Farmácia → bloqueia gravação
+                if (scopedFarmacia.length === 0) {
                     console.warn('[Farmácia] Usuário sem unit_id no escopo de Farmácia.');
-                    setUnidadeAtiva(null);
+                    setUnidadeAtivaState(null);
                     setUnidades([]);
-                    setIsUnitResolved(true);
+                    if (storageKey) {
+                        try { sessionStorage.removeItem(storageKey); } catch (_) {}
+                    }
                     return;
                 }
 
-                // Obtém os UUIDs únicos de unidade do escopo do usuário
-                const unitIds = [...new Set(farmaciaScopes.map(s => s.unit_id))];
+                const unitIds = [...new Set(scopedFarmacia.map(s => s.unit_id))];
 
-                // Busca os dados reais dessas unidades no banco
                 const { data: unitRows, error: unitError } = await supabase
                     .from('units')
                     .select('id, name')
-                    .in('id', unitIds);
+                    .in('id', unitIds)
+                    .order('name');
 
                 if (unitError) throw unitError;
+                if (cancelled) return;
 
                 const unidadesDisponiveis = (unitRows || []).map(u => ({
                     id: u.id,
@@ -99,28 +241,36 @@ export const FarmaciaProvider = ({ children }) => {
                 setUnidades(unidadesDisponiveis);
 
                 if (unidadesDisponiveis.length === 0) {
-                    // Scopes existem mas os UUIDs não batem com nenhuma unit → bloqueia
                     console.warn('[Farmácia] unit_id do scope não encontrado na tabela units.');
-                    setUnidadeAtiva(null);
-                } else if (unidadesDisponiveis.length === 1) {
-                    // Escopo único → fixa e trava a unidade
-                    setUnidadeAtiva(unidadesDisponiveis[0]);
+                    setUnidadeAtivaState(null);
+                    if (storageKey) {
+                        try { sessionStorage.removeItem(storageKey); } catch (_) {}
+                    }
                 } else {
-                    // Multiunidade real (ex: GESTOR com acesso a UPA + UMSJ) → padrão = primeira
-                    setUnidadeAtiva(unidadesDisponiveis[0]);
+                    const chosenUnit = selectPreservedOrDefaultUnit(unidadesDisponiveis);
+                    setUnidadeAtivaState(chosenUnit);
+                    if (storageKey && chosenUnit?.id) {
+                        try { sessionStorage.setItem(storageKey, chosenUnit.id); } catch (_) {}
+                    }
                 }
-
             } catch (e) {
-                console.error('[Farmácia] Falha ao resolver unidade ativa:', e);
-                // Em caso de erro, mantém null — não usa UPA como fallback
-                setUnidadeAtiva(null);
+                if (!cancelled) {
+                    console.error('[Farmácia] Falha ao resolver unidade ativa:', e);
+                    setUnidadeAtivaState(null);
+                }
             } finally {
-                setIsUnitResolved(true);
+                if (!cancelled) {
+                    setIsUnitResolved(true);
+                }
             }
         };
 
         resolveUnit();
-    }, [scopes, isSuperAdmin]);
+
+        return () => {
+            cancelled = true;
+        };
+    }, [authLoading, authUser, tenantLink, tenantId, effectiveTenantId, scopes, accessibleModules, isSuperAdmin]);
 
     const registrarEntrada = (novaEntrada) => {
         const id = Date.now();
@@ -156,6 +306,9 @@ export const FarmaciaProvider = ({ children }) => {
             setUnidadeAtiva,
             unidades,
             isUnitResolved,
+            podeTrocarUnidade,
+            isMovementInProgress,
+            setIsSubmittingMovement,
             openModal, setOpenModal,
             dataRefreshKey, triggerDataRefresh,
             estoqueLocal, atualizarEstoque,
@@ -164,6 +317,12 @@ export const FarmaciaProvider = ({ children }) => {
             {children}
         </FarmaciaContext.Provider>
     );
+};
+
+export const FarmaciaProvider = ({ children }) => {
+    const parentContext = useContext(FarmaciaContext);
+    if (parentContext) return children;
+    return <FarmaciaProviderInner>{children}</FarmaciaProviderInner>;
 };
 
 export const useFarmacia = () => {

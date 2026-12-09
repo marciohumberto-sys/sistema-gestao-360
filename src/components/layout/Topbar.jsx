@@ -1,17 +1,19 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Bell, User, Plus, LogOut } from 'lucide-react';
+import { Bell, User, Plus, LogOut, Building2, CheckCircle2 } from 'lucide-react';
 import { brandConfig } from '../../config/brand';
 import { useAuth } from '../../context/AuthContext';
 import { getLogoClickRedirectPath } from '../../utils/authUtils';
-import { supabase } from '../../lib/supabase';
-import { updateFarmaciaUser } from '../../services/farmaciaUsers.service';
 import { useCompras } from '../../context/ComprasContext';
+import { useFarmacia } from '../../pages/farmacia/FarmaciaContext';
+import FarmaciaAlertModal from '../../pages/farmacia/components/FarmaciaAlertModal';
+import '../../pages/farmacia/FarmaciaModal.css';
+import '../../pages/farmacia/FarmaciaPages.css';
 
 const Topbar = () => {
     const location = useLocation();
     const navigate = useNavigate();
-    const { authUser, logout, isSuperAdmin, accessibleModules, tenantLink, scopes } = useAuth();
+    const { authUser, logout, isSuperAdmin, accessibleModules, tenantLink } = useAuth();
     
     // Derivar nome do usuário a exibir: full_name > name > login derivado do email
     const displayName = authUser?.user_metadata?.full_name
@@ -33,26 +35,19 @@ const Topbar = () => {
         loading: comprasContextLoading 
     } = useCompras();
 
-    const [currentUnitName, setCurrentUnitName] = useState('');
-    const [isUnitModalOpen, setIsUnitModalOpen] = useState(false);
-    const [selectedUnit, setSelectedUnit] = useState('');
-    const [isSavingUnit, setIsSavingUnit] = useState(false);
-    const [toastMessage, setToastMessage] = useState('');
-    const [showConfirmUnit, setShowConfirmUnit] = useState(false);
+    const {
+        unidadeAtiva,
+        setUnidadeAtiva,
+        unidades,
+        isUnitResolved,
+        podeTrocarUnidade,
+        isMovementInProgress
+    } = useFarmacia();
 
-    useEffect(() => {
-        if (accessibleModules.includes('FARMACIA') && scopes) {
-            const farmaciaScope = scopes.find(s => s.module_key === 'FARMACIA' && s.unit_id);
-            if (farmaciaScope) {
-                supabase.from('units').select('name').eq('id', farmaciaScope.unit_id).single()
-                    .then(({ data }) => {
-                        if (data) setCurrentUnitName(data.name);
-                    });
-            } else if (isSuperAdmin) {
-                setCurrentUnitName('Todas');
-            }
-        }
-    }, [accessibleModules, scopes, isSuperAdmin]);
+    const [pendingUnit, setPendingUnit] = useState(null);
+    const [unitToast, setUnitToast] = useState(null);
+    const [unitAlert, setUnitAlert] = useState({ isOpen: false, title: '', message: '', type: 'error' });
+    const toastTimeoutRef = useRef(null);
     
     const role = isSuperAdmin ? 'SUPERADMIN' : String(tenantLink?.profile || tenantLink?.role || 'VISUALIZADOR').trim().toUpperCase();
     const canWriteGlobal = role !== 'VISUALIZADOR';
@@ -68,6 +63,90 @@ const Topbar = () => {
         document.addEventListener('mousedown', handleClickOutside);
         return () => document.removeEventListener('mousedown', handleClickOutside);
     }, []);
+
+    useEffect(() => {
+        return () => {
+            if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
+        };
+    }, []);
+
+    useEffect(() => {
+        if (!pendingUnit) return;
+        const handleEsc = (e) => {
+            if (e.key === 'Escape') setPendingUnit(null);
+        };
+        document.addEventListener('keydown', handleEsc);
+        return () => document.removeEventListener('keydown', handleEsc);
+    }, [pendingUnit]);
+
+    const showUnitSuccessToast = (unitLabel) => {
+        if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
+        setUnitToast(`Unidade alterada com sucesso! Você está operando na ${unitLabel}.`);
+        toastTimeoutRef.current = setTimeout(() => {
+            setUnitToast(null);
+        }, 3500);
+    };
+
+    const handleSelectFarmaciaUnit = (e) => {
+        const nextUnitId = e.target.value;
+        if (!nextUnitId || nextUnitId === unidadeAtiva?.id) return;
+
+        if (isMovementInProgress) {
+            setUserMenuOpen(false);
+            setUnitAlert({
+                isOpen: true,
+                title: 'Troca indisponível',
+                message: 'Conclua ou feche a movimentação em andamento antes de alterar a unidade operacional.',
+                type: 'error'
+            });
+            return;
+        }
+
+        const targetUnit = unidades.find(u => u.id === nextUnitId);
+        if (!podeTrocarUnidade || !targetUnit) {
+            setUserMenuOpen(false);
+            setUnitAlert({
+                isOpen: true,
+                title: 'Erro ao alterar unidade',
+                message: 'A unidade selecionada não está autorizada para o seu perfil de acesso.',
+                type: 'error'
+            });
+            return;
+        }
+
+        setPendingUnit(targetUnit);
+        setUserMenuOpen(false);
+    };
+
+    const handleConfirmUnitChange = () => {
+        if (!pendingUnit) return;
+        const targetUnit = pendingUnit;
+
+        try {
+            if (isMovementInProgress) {
+                throw new Error('Não é possível alterar a unidade durante uma movimentação em andamento.');
+            }
+            if (!podeTrocarUnidade || !unidades.some(u => u.id === targetUnit.id)) {
+                throw new Error('A unidade selecionada não está autorizada para o seu usuário.');
+            }
+
+            const updated = setUnidadeAtiva(targetUnit.id);
+            if (!updated) {
+                throw new Error('Não foi possível atualizar a unidade operacional. Tente novamente.');
+            }
+
+            setPendingUnit(null);
+            showUnitSuccessToast(targetUnit.label);
+        } catch (err) {
+            setPendingUnit(null);
+            setUnitAlert({
+                isOpen: true,
+                title: 'Erro ao alterar unidade',
+                message: err?.message || 'Não foi possível concluir a alteração da unidade operacional.',
+                type: 'error'
+            });
+        }
+    };
 
     const handleLogout = async () => {
         await logout();
@@ -179,19 +258,44 @@ const Topbar = () => {
                                 )}
                             </div>
                             
-                            {isFarmacia && accessibleModules.includes('FARMACIA') && !isSuperAdmin && (
+                            {isFarmacia && (accessibleModules.includes('FARMACIA') || isSuperAdmin) && (
                                 <div style={{ padding: '12px 16px', borderBottom: '1px solid #e2e8f0' }}>
                                     <span style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#64748b', marginBottom: '6px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Minha unidade</span>
-                                    <button
-                                        onClick={() => {
-                                            setSelectedUnit(currentUnitName || 'UPA');
-                                            setIsUnitModalOpen(true);
-                                            setUserMenuOpen(false);
-                                        }}
-                                        style={{ display: 'block', width: '100%', textAlign: 'left', background: 'var(--bg-muted-light)', border: '1px solid var(--border)', padding: '8px 12px', borderRadius: '6px', cursor: 'pointer', fontSize: '13px', fontWeight: 600, color: 'var(--color-primary)' }}
-                                    >
-                                        {currentUnitName || 'Carregando...'}
-                                    </button>
+                                    {podeTrocarUnidade ? (
+                                        <select
+                                            value={unidadeAtiva?.id || ''}
+                                            disabled={isMovementInProgress}
+                                            title={isMovementInProgress ? 'Conclua ou feche a movimentação em andamento antes de trocar de unidade.' : 'Selecionar unidade operacional'}
+                                            onChange={handleSelectFarmaciaUnit}
+                                            style={{
+                                                display: 'block',
+                                                width: '100%',
+                                                textAlign: 'left',
+                                                background: 'var(--bg-muted-light)',
+                                                border: '1px solid var(--border)',
+                                                padding: '8px 12px',
+                                                borderRadius: '6px',
+                                                cursor: isMovementInProgress ? 'not-allowed' : 'pointer',
+                                                opacity: isMovementInProgress ? 0.65 : 1,
+                                                fontSize: '13px',
+                                                fontWeight: 600,
+                                                color: 'var(--color-primary)',
+                                                outline: 'none',
+                                                appearance: 'menulist'
+                                            }}
+                                        >
+                                            {unidades.map(u => (
+                                                <option key={u.id} value={u.id}>{u.label}</option>
+                                            ))}
+                                        </select>
+                                    ) : (
+                                        <div
+                                            title={isUnitResolved && unidades.length === 1 ? 'Unidade operacional vinculada ao seu perfil de acesso.' : undefined}
+                                            style={{ display: 'block', width: '100%', textAlign: 'left', background: 'var(--bg-muted-light)', border: '1px solid var(--border)', padding: '8px 12px', borderRadius: '6px', fontSize: '13px', fontWeight: 600, color: 'var(--color-primary)' }}
+                                        >
+                                            {!isUnitResolved ? 'Carregando...' : (unidadeAtiva?.label || 'Nenhuma unidade vinculada')}
+                                        </div>
+                                    )}
                                 </div>
                             )}
 
@@ -229,79 +333,65 @@ const Topbar = () => {
                 </div>
             </div>
 
-            {isUnitModalOpen && (
-                <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999 }}>
-                    <div style={{ background: '#fff', padding: '24px', borderRadius: '12px', width: '320px', boxShadow: '0 10px 25px rgba(0,0,0,0.2)' }}>
-                        {!showConfirmUnit ? (
-                            <>
-                                <h3 style={{ margin: '0 0 16px 0', fontSize: '16px', color: '#0f172a' }}>Minha unidade</h3>
-                                <div style={{ marginBottom: '24px' }}>
-                                    <p style={{ fontSize: '13px', color: '#64748b', marginBottom: '12px' }}>Unidade Operacional</p>
-                                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px', cursor: 'pointer' }}>
-                                        <input type="radio" name="unit" checked={selectedUnit === 'UPA'} onChange={() => setSelectedUnit('UPA')} />
-                                        <span style={{ fontSize: '14px', color: '#334155' }}>UPA</span>
-                                    </label>
-                                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
-                                        <input type="radio" name="unit" checked={selectedUnit === 'UMSJ'} onChange={() => setSelectedUnit('UMSJ')} />
-                                        <span style={{ fontSize: '14px', color: '#334155' }}>UMSJ</span>
-                                    </label>
+            {pendingUnit && (
+                <div className="farmacia-modal-confirm-overlay" onClick={() => setPendingUnit(null)}>
+                    <div className="farmacia-modal-confirm-card" onClick={e => e.stopPropagation()}>
+                        <div className="farmacia-modal-confirm-header">
+                            <div style={{ padding: '8px', borderRadius: '10px', background: 'rgba(0, 150, 125, 0.1)', color: 'var(--color-primary)', display: 'flex' }}>
+                                <Building2 size={20} />
+                            </div>
+                            <h2 className="farmacia-modal-confirm-title" style={{ margin: 0 }}>Confirmar troca de unidade</h2>
+                        </div>
+                        <div className="farmacia-modal-confirm-body">
+                            <p className="farmacia-modal-confirm-msg" style={{ marginBottom: '1rem' }}>
+                                Deseja alterar sua unidade operacional de <strong>{unidadeAtiva?.label || '—'}</strong> para <strong>{pendingUnit.label}</strong>?
+                            </p>
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem', padding: '0.75rem', borderRadius: '10px', background: 'var(--bg-muted-light, #f8fafc)', border: '1px solid var(--border)' }}>
+                                <div>
+                                    <span style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '2px' }}>Unidade atual</span>
+                                    <strong style={{ fontSize: '14px', color: 'var(--text)' }}>{unidadeAtiva?.label || '—'}</strong>
                                 </div>
-                                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-                                    <button onClick={() => setIsUnitModalOpen(false)} style={{ padding: '8px 16px', background: 'transparent', border: '1px solid #cbd5e1', borderRadius: '6px', cursor: 'pointer', fontSize: '13px' }}>Cancelar</button>
-                                    <button onClick={() => {
-                                        if (selectedUnit === currentUnitName) {
-                                            setIsUnitModalOpen(false);
-                                        } else {
-                                            setShowConfirmUnit(true);
-                                        }
-                                    }} style={{ padding: '8px 16px', background: 'var(--color-primary)', color: '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '13px', fontWeight: 600 }}>Salvar alteração</button>
+                                <div>
+                                    <span style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '2px' }}>Unidade de destino</span>
+                                    <strong style={{ fontSize: '14px', color: 'var(--color-primary)' }}>{pendingUnit.label}</strong>
                                 </div>
-                            </>
-                        ) : (
-                            <>
-                                <h3 style={{ margin: '0 0 16px 0', fontSize: '16px', color: '#0f172a' }}>Alterar unidade</h3>
-                                <p style={{ fontSize: '14px', color: '#334155', marginBottom: '24px', lineHeight: '1.5' }}>
-                                    Deseja alterar sua unidade operacional de <strong>{currentUnitName}</strong> para <strong>{selectedUnit}</strong>?
-                                </p>
-                                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-                                    <button onClick={() => setShowConfirmUnit(false)} disabled={isSavingUnit} style={{ padding: '8px 16px', background: 'transparent', border: '1px solid #cbd5e1', borderRadius: '6px', cursor: 'pointer', fontSize: '13px' }}>Cancelar</button>
-                                    <button onClick={async () => {
-                                        setIsSavingUnit(true);
-                                        try {
-                                            const payload = {
-                                                email: authUser.email,
-                                                name: authUser.user_metadata?.full_name || authUser.user_metadata?.name || authUser.email.split('@')[0],
-                                                profile: tenantLink.role,
-                                                status: tenantLink.is_active ? 'ATIVO' : 'INATIVO',
-                                                units: [selectedUnit]
-                                            };
-                                            await updateFarmaciaUser(tenantLink.id, payload);
-                                            setToastMessage(`Unidade alterada para ${selectedUnit} com sucesso.`);
-                                            setIsUnitModalOpen(false);
-                                            setShowConfirmUnit(false);
-                                            setTimeout(() => {
-                                                window.location.reload();
-                                            }, 1500);
-                                        } catch (e) {
-                                            alert('Erro: ' + e.message);
-                                        } finally {
-                                            setIsSavingUnit(false);
-                                        }
-                                    }} disabled={isSavingUnit} style={{ padding: '8px 16px', background: 'var(--color-primary)', color: '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '13px', fontWeight: 600 }}>
-                                        {isSavingUnit ? 'Aguarde...' : 'Confirmar alteração'}
-                                    </button>
-                                </div>
-                            </>
-                        )}
+                            </div>
+                        </div>
+                        <div className="farmacia-modal-confirm-footer">
+                            <button
+                                type="button"
+                                className="btn-confirm-cancel"
+                                onClick={() => setPendingUnit(null)}
+                            >
+                                Cancelar
+                            </button>
+                            <button
+                                type="button"
+                                className="farmacia-btn-primary"
+                                onClick={handleConfirmUnitChange}
+                                style={{ padding: '0.6rem 1.25rem', borderRadius: '8px', fontWeight: 700 }}
+                            >
+                                Confirmar
+                            </button>
+                        </div>
                     </div>
                 </div>
             )}
 
-            {toastMessage && (
-                <div style={{ position: 'fixed', bottom: '24px', right: '24px', background: '#059669', color: '#fff', padding: '12px 24px', borderRadius: '8px', boxShadow: '0 4px 12px rgba(0,0,0,0.15)', zIndex: 10000, fontSize: '14px', fontWeight: 500 }}>
-                    {toastMessage}
+            {unitToast && (
+                <div className="farmacia-toast farmacia-toast-global" role="status">
+                    <CheckCircle2 size={15} /> {unitToast}
                 </div>
             )}
+
+            <FarmaciaAlertModal
+                isOpen={unitAlert.isOpen}
+                onClose={() => setUnitAlert(prev => ({ ...prev, isOpen: false }))}
+                title={unitAlert.title}
+                message={unitAlert.message}
+                type={unitAlert.type}
+            />
+
         </header>
     );
 };

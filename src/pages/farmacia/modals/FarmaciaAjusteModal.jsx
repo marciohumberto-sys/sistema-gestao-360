@@ -12,8 +12,10 @@ import '../FarmaciaModal.css';
 
 const def = { quantidadeAnterior: '', quantidadeAjustada: '', motivo: '', observacao: '' };
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const FarmaciaAjusteModal = ({ isOpen, onClose }) => {
-    const { unidadeAtiva, isUnitResolved, estoqueLocal } = useFarmacia();
+    const { unidadeAtiva, isUnitResolved, estoqueLocal, setIsSubmittingMovement } = useFarmacia();
     const { tenantId } = useTenant();
     const { tenantLink, isSuperAdmin } = useAuth();
     const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
@@ -92,7 +94,8 @@ const FarmaciaAjusteModal = ({ isOpen, onClose }) => {
         }
 
         // Bloqueia gravação se a unidade ainda não foi resolvida ou não existe
-        if (!isUnitResolved || !unidadeAtiva?.id) {
+        const activeUnitId = unidadeAtiva?.id;
+        if (!isUnitResolved || !activeUnitId || !UUID_REGEX.test(activeUnitId)) {
             showAlert('Unidade não identificada', 'Sua unidade ativa não foi identificada. Verifique seu perfil de acesso.', 'error');
             return;
         }
@@ -107,6 +110,7 @@ const FarmaciaAjusteModal = ({ isOpen, onClose }) => {
 
         if (isSaving) return;
         setIsSaving(true);
+        setIsSubmittingMovement(true);
 
         try {
             const { data: authData } = await supabase.auth.getUser();
@@ -115,7 +119,7 @@ const FarmaciaAjusteModal = ({ isOpen, onClose }) => {
             // Usa UUID direto — sem busca por label para evitar ambiguidade
             const { data: unitData } = await supabase.from('units')
                 .select('id, secretariat_id')
-                .eq('id', unidadeAtiva.id)
+                .eq('id', activeUnitId)
                 .single();
 
             let targetSecretariatId = unitData?.secretariat_id;
@@ -155,6 +159,7 @@ const FarmaciaAjusteModal = ({ isOpen, onClose }) => {
             showAlert('Erro Inesperado', 'Erro inesperado ao registrar ajuste.', 'error');
         } finally {
             setIsSaving(false);
+            setIsSubmittingMovement(false);
         }
     };
 
