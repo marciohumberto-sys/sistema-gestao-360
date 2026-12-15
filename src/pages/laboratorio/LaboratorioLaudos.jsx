@@ -4,13 +4,13 @@ import {
     CheckCircle2, AlertTriangle, Search, RefreshCw, 
     Activity, Clock, User, Loader2, FileText, Printer, Download, SlidersHorizontal, ChevronDown, ChevronUp, Check
 } from 'lucide-react';
-import html2pdf from 'html2pdf.js';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
 import JSZip from 'jszip';
 import './LaboratorioConferencia.css';
 import './LaboratorioLaudos.css';
 import { laboratorioLaudosService } from '../../services/api/laboratorioLaudos.service';
+import { generateIndividualLaudoPdf } from '../../utils/laudoPdfPagination';
 import { ATTENDANCE_ORIGINS, formatAttendanceOrigin, parseHemoNumber, formatHemoResultValue, formatHemoReferenceText, resolveHemoReference, expandHemogramaMorphologyAbbreviations, formatDateTimeRecife, formatDateOnlyBR, formatTimeOnly, normalizeString, formatProtocolDisplay, buildZipPdfFileName, POSTOS_UNIDADES_ORDENADOS, TODAS_ORIGENS } from '../../utils/laboratorioHelpers';
 import {
     LAB_EXAM_CATEGORIES,
@@ -619,7 +619,7 @@ const LaudoURI = ({ selectedExam, examDetails, formatDateTimeH, patientCode, for
         if (!res) return null;
 
         return (
-            <div key={label} style={{ display: 'grid', gridTemplateColumns: '40% 30% 30%', borderBottom: '1px solid #f8fafc', padding: '3px 4px', fontSize: '11px' }}>
+            <div key={label} data-pdf-clinical-item="true" style={{ display: 'grid', gridTemplateColumns: '40% 30% 30%', borderBottom: '1px solid #f8fafc', padding: '3px 4px', fontSize: '11px' }}>
                 <div style={{ fontWeight: 500, color: '#334155' }}>{label}</div>
                 <div style={{ color: '#0f172a' }}>{res}</div>
                 <div style={{ color: '#64748b' }}>{unit}</div>
@@ -701,9 +701,9 @@ const LaudoURI = ({ selectedExam, examDetails, formatDateTimeH, patientCode, for
                         <div><strong>Método:</strong> <span style={{ color: '#0f172a' }}>Químico - Microscópico</span></div>
                     </div>
                     
-                    <div style={{ marginBottom: '8px' }}>
-                        <div style={{ fontWeight: 'bold', fontSize: '12px', color: '#1e293b', borderBottom: '1px solid #cbd5e1', paddingBottom: '2px', marginBottom: '4px' }}>EXAME FÍSICO</div>
-                        <div style={{ display: 'grid', gridTemplateColumns: '40% 30% 30%', padding: '2px 4px', fontSize: '10px', color: '#64748b', fontWeight: 'bold' }}>
+                    <div data-pdf-section-group="true" style={{ marginBottom: '8px' }}>
+                        <div data-pdf-section-header="true" style={{ fontWeight: 'bold', fontSize: '12px', color: '#1e293b', borderBottom: '1px solid #cbd5e1', paddingBottom: '2px', marginBottom: '4px' }}>EXAME FÍSICO</div>
+                        <div data-pdf-section-header="true" style={{ display: 'grid', gridTemplateColumns: '40% 30% 30%', padding: '2px 4px', fontSize: '10px', color: '#64748b', fontWeight: 'bold' }}>
                             <div>PARÂMETRO</div><div>RESULTADO</div><div>UNIDADE</div>
                         </div>
                         {renderRow('Volume', ['VOLUME'])}
@@ -713,9 +713,9 @@ const LaudoURI = ({ selectedExam, examDetails, formatDateTimeH, patientCode, for
                         {renderRow('pH', ['PH'])}
                     </div>
 
-                    <div style={{ marginBottom: '8px' }}>
-                        <div style={{ fontWeight: 'bold', fontSize: '12px', color: '#1e293b', borderBottom: '1px solid #cbd5e1', paddingBottom: '2px', marginBottom: '4px' }}>EXAME QUÍMICO</div>
-                        <div style={{ display: 'grid', gridTemplateColumns: '40% 30% 30%', padding: '2px 4px', fontSize: '10px', color: '#64748b', fontWeight: 'bold' }}>
+                    <div data-pdf-section-group="true" style={{ marginBottom: '8px' }}>
+                        <div data-pdf-section-header="true" style={{ fontWeight: 'bold', fontSize: '12px', color: '#1e293b', borderBottom: '1px solid #cbd5e1', paddingBottom: '2px', marginBottom: '4px' }}>EXAME QUÍMICO</div>
+                        <div data-pdf-section-header="true" style={{ display: 'grid', gridTemplateColumns: '40% 30% 30%', padding: '2px 4px', fontSize: '10px', color: '#64748b', fontWeight: 'bold' }}>
                             <div>PARÂMETRO</div><div>RESULTADO</div><div>UNIDADE</div>
                         </div>
                         {renderRow('Proteínas', ['PROTEINA', 'PROTEINAS'])}
@@ -724,12 +724,12 @@ const LaudoURI = ({ selectedExam, examDetails, formatDateTimeH, patientCode, for
                         {renderRow('Urobilinogênio', ['UROBILINOGENIO'])}
                         {renderRow('Bilirrubina', ['BILIRRUBINA', 'BILIRRUBINAS'])}
                         {renderRow('Sangue/Hemoglobina', ['SANGUE', 'HEMOGLOBINA'])}
-                        {renderRow('Nitrito', ['NITRITO', 'NITRITOS'])}
+                        {renderRow('Nitrito', ['NITRITOS', 'NITRITO'])}
                     </div>
 
-                    <div style={{ marginBottom: '8px' }}>
-                        <div style={{ fontWeight: 'bold', fontSize: '12px', color: '#1e293b', borderBottom: '1px solid #cbd5e1', paddingBottom: '2px', marginBottom: '4px' }}>SEDIMENTOSCOPIA</div>
-                        <div style={{ display: 'grid', gridTemplateColumns: '40% 30% 30%', padding: '2px 4px', fontSize: '10px', color: '#64748b', fontWeight: 'bold' }}>
+                    <div data-pdf-section-group="true" style={{ marginBottom: '8px' }}>
+                        <div data-pdf-section-header="true" style={{ fontWeight: 'bold', fontSize: '12px', color: '#1e293b', borderBottom: '1px solid #cbd5e1', paddingBottom: '2px', marginBottom: '4px' }}>SEDIMENTOSCOPIA</div>
+                        <div data-pdf-section-header="true" style={{ display: 'grid', gridTemplateColumns: '40% 30% 30%', padding: '2px 4px', fontSize: '10px', color: '#64748b', fontWeight: 'bold' }}>
                             <div>PARÂMETRO</div><div>RESULTADO</div><div>UNIDADE</div>
                         </div>
                         {renderRow('Células Epiteliais', ['CELULAS', 'EPITELIAIS'])}
@@ -743,9 +743,9 @@ const LaudoURI = ({ selectedExam, examDetails, formatDateTimeH, patientCode, for
                     </div>
 
                     {obsVal && (
-                        <div style={{ marginBottom: '8px' }}>
-                            <div style={{ fontWeight: 'bold', fontSize: '12px', color: '#1e293b', borderBottom: '1px solid #cbd5e1', paddingBottom: '2px', marginBottom: '4px' }}>OBSERVAÇÃO</div>
-                            <div style={{ fontSize: '11px', color: '#0f172a', padding: '2px 4px', whiteSpace: 'pre-wrap' }}>{obsVal}</div>
+                        <div data-pdf-section-group="true" style={{ marginBottom: '8px' }}>
+                            <div data-pdf-section-header="true" style={{ fontWeight: 'bold', fontSize: '12px', color: '#1e293b', borderBottom: '1px solid #cbd5e1', paddingBottom: '2px', marginBottom: '4px' }}>OBSERVAÇÃO</div>
+                            <div data-pdf-clinical-item="true" data-pdf-splittable-text="true" style={{ fontSize: '11px', color: '#0f172a', padding: '2px 4px', whiteSpace: 'pre-wrap' }}>{obsVal}</div>
                         </div>
                     )}
                 </div>
@@ -800,7 +800,7 @@ const LaudoPAR = ({ selectedExam, examDetails, formatDateTimeH, patientCode, for
         if (!res) return null;
         
         return (
-            <div key={param.id} style={{ display: 'grid', gridTemplateColumns: '50% 50%', borderBottom: '1px solid #f8fafc', padding: '3px 4px', fontSize: '11px' }}>
+            <div key={param.id} data-pdf-clinical-item="true" style={{ display: 'grid', gridTemplateColumns: '50% 50%', borderBottom: '1px solid #f8fafc', padding: '3px 4px', fontSize: '11px' }}>
                 <div style={{ fontWeight: 500, color: '#334155' }}>{param.parameter_name || param.parameter_code}</div>
                 <div style={{ color: '#0f172a' }}>{res}</div>
             </div>
@@ -875,17 +875,17 @@ const LaudoPAR = ({ selectedExam, examDetails, formatDateTimeH, patientCode, for
                         <div><strong>Método:</strong> <span style={{ color: '#0f172a' }}>Hoffman</span></div>
                     </div>
                     
-                    <div style={{ marginBottom: '8px' }}>
-                        <div style={{ display: 'grid', gridTemplateColumns: '50% 50%', padding: '2px 4px', fontSize: '10px', color: '#64748b', fontWeight: 'bold' }}>
+                    <div data-pdf-section-group="true" style={{ marginBottom: '8px' }}>
+                        <div data-pdf-section-header="true" style={{ display: 'grid', gridTemplateColumns: '50% 50%', padding: '2px 4px', fontSize: '10px', color: '#64748b', fontWeight: 'bold' }}>
                             <div>PARÂMETRO</div><div>RESULTADO</div>
                         </div>
                         {examDetails.filter(p => !isObs(p.parameter_name || p.parameter_code || '')).map(renderRow)}
                     </div>
 
                     {obsVal && (
-                        <div style={{ marginBottom: '8px' }}>
-                            <div style={{ fontWeight: 'bold', fontSize: '12px', color: '#1e293b', borderBottom: '1px solid #cbd5e1', paddingBottom: '2px', marginBottom: '4px' }}>OBSERVAÇÃO</div>
-                            <div style={{ fontSize: '11px', color: '#0f172a', padding: '2px 4px', whiteSpace: 'pre-wrap' }}>{obsVal}</div>
+                        <div data-pdf-section-group="true" style={{ marginBottom: '8px' }}>
+                            <div data-pdf-section-header="true" style={{ fontWeight: 'bold', fontSize: '12px', color: '#1e293b', borderBottom: '1px solid #cbd5e1', paddingBottom: '2px', marginBottom: '4px' }}>OBSERVAÇÃO</div>
+                            <div data-pdf-clinical-item="true" data-pdf-splittable-text="true" style={{ fontSize: '11px', color: '#0f172a', padding: '2px 4px', whiteSpace: 'pre-wrap' }}>{obsVal}</div>
                         </div>
                     )}
                 </div>
@@ -1316,7 +1316,7 @@ const GraficoHistoricoExame = ({ historico, refMin, refMax, subtitle, examCode }
     const referenceLabelX = plotLeft - 10;
 
     return (
-        <div style={{ marginTop: '20px', maxWidth: `${width}px` }}>
+        <div data-pdf-clinical-item="true" style={{ marginTop: '20px', maxWidth: `${width}px` }}>
             <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', marginBottom: '10px', borderBottom: '1px solid #e2e8f0', paddingBottom: '4px' }}>
                 <span style={{ fontSize: '11px', fontWeight: 'bold', color: '#334155' }}>RESULTADOS ANTERIORES</span>
                 <span style={{ fontSize: '10px', color: '#64748b' }}>{subtitle || 'Evolução'}</span>
@@ -1986,7 +1986,7 @@ const LaudoExameSimples = ({ selectedExam, examDetails, loadingDetails, formatDa
                             const referenceLabelX = plotLeft - 10;
 
                             return (
-                                <div style={{ marginTop: '20px', maxWidth: `${width}px` }} key="hdl-history">
+                                <div data-pdf-clinical-item="true" style={{ marginTop: '20px', maxWidth: `${width}px` }} key="hdl-history">
                                     <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', marginBottom: '10px', borderBottom: '1px solid #e2e8f0', paddingBottom: '4px' }}>
                                         <span style={{ fontSize: '11px', fontWeight: 'bold', color: '#334155' }}>RESULTADOS ANTERIORES</span>
                                         <span style={{ fontSize: '10px', color: '#64748b' }}>{subtitleHDL}</span>
@@ -4219,112 +4219,22 @@ const LaboratorioLaudos = () => {
         
         try {
             setGeneratingPdf(true);
-            const element = laudoRef.current;
-            element.classList.add('pdf-export-mode');
-
             const protocolo = formatProtocolDisplay(selectedExam.protocolo, '') || selectedExam.attendance_id || selectedExam.id || 'sem_protocolo';
             const exame = selectedExam.exameCodigo || 'exame';
+            const filename = `laudo_${protocolo}_${exame}.pdf`;
 
-            const opt = {
-                margin:       [26, 10, 10, 10], // Aumentado top para 26mm para caber o cabeçalho de continuação + logo
-                filename:     `laudo_${protocolo}_${exame}.pdf`,
-                image:        { type: 'jpeg', quality: 0.98 },
-                html2canvas:  { scale: 2, useCORS: true, logging: false },
-                jsPDF:        { unit: 'mm', format: 'a4', orientation: 'portrait' },
-                pagebreak:    { mode: ['css', 'legacy'] }
-            };
+            await generateIndividualLaudoPdf({
+                sourceElement: laudoRef.current,
+                selectedExam,
+                filename
+            });
 
-            await html2pdf().set(opt).from(element).toPdf().get('pdf').then(function(pdf) {
-                const totalPages = pdf.internal.getNumberOfPages();
-                let realPages = totalPages;
-
-                // Determina a página final baseada no último conteúdo real do laudo (o rodapé)
-                const footerElement = element.querySelector('.hemo-report-bottom') || element.querySelector('.hemo-signature-area');
-                if (footerElement) {
-                    const elementRect = element.getBoundingClientRect();
-                    const footerRect = footerElement.getBoundingClientRect();
-                    
-                    // O html2pdf dimensiona a largura do elemento para 190mm
-                    const pxToMm = 190 / elementRect.width;
-                    const contentBottomMm = (footerRect.bottom - elementRect.top) * pxToMm;
-                    
-                    // Altura da página: 297mm - 26mm(top) - 10mm(bottom) = 261mm de área útil
-                    const pageHeightMm = 261;
-                    const semanticEndPage = Math.ceil(contentBottomMm / pageHeightMm);
-                    
-                    if (semanticEndPage > 0 && semanticEndPage < totalPages) {
-                        realPages = semanticEndPage;
-                        // Remove as páginas extras que contêm apenas whitespace
-                        for (let i = totalPages; i > realPages; i--) {
-                            pdf.deletePage(i);
-                        }
-                    }
-                }
-
-                for (let i = 2; i <= realPages; i++) {
-                    pdf.setPage(i);
-                    
-                    // Fundo da faixa do título do exame
-                    pdf.setFillColor(248, 250, 252); // #f8fafc
-                    pdf.rect(10, 10, 190, 9, 'F');
-                    
-                    // Detalhe azul à esquerda
-                    pdf.setFillColor(59, 130, 246); // #3b82f6
-                    pdf.rect(10, 10, 1.5, 9, 'F');
-
-                    // Texto do título
-                    pdf.setFontSize(8);
-                    pdf.setTextColor(30, 41, 59); // #1e293b
-                    pdf.setFont("helvetica", "bold");
-                    const titulo = `${selectedExam.exameCodigo} - ${selectedExam.exameNome} (Continuação)`;
-                    pdf.text(titulo, 14, 14.2);
-
-                    // Linha do paciente
-                    pdf.setFontSize(7);
-                    pdf.setTextColor(100, 116, 139); // #64748b
-                    pdf.setFont("helvetica", "normal");
-                    const pacienteInfo = `Paciente: ${selectedExam.pacienteNome || ''} | RG: ${selectedExam.pacienteRg || '---'} | Protocolo: ${selectedExam.protocolo || ''} | Data: ${selectedExam.dataAtendimento || ''}`;
-                    pdf.text(pacienteInfo, 14, 17.5);
-
-                    // Cabeçalho da tabela de parâmetros (não se aplica ao formato descritivo da citologia)
-                    if (!isCitologiaExam(selectedExam.exameCodigo)) {
-                        pdf.setFontSize(7);
-                        pdf.setTextColor(51, 65, 85); // #334155
-                        pdf.setFont("helvetica", "bold");
-                        pdf.text("PARÂMETRO", 14, 23);
-                        pdf.text("RESULTADO", 86, 23);
-                        pdf.text("VALOR DE REFERÊNCIA", 124, 23);
-                    }
-                    
-                    // Linha divisória inferior
-                    pdf.setDrawColor(203, 213, 225); // #cbd5e1
-                    pdf.setLineWidth(0.3);
-                    pdf.line(10, 24.5, 200, 24.5);
-                    
-                    // Logo do Laboratório na continuação
-                    try {
-                        const logoElement = laudoRef.current.querySelector('.print-logo-img');
-                        if (logoElement) {
-                            // Dimensions: we want it small, say max height 6mm
-                            const aspect = logoElement.naturalWidth / logoElement.naturalHeight;
-                            const h = 6;
-                            const w = h * aspect;
-                            pdf.addImage(logoElement, 'PNG', 10, 3, w, h);
-                        }
-                    } catch (e) {
-                        console.warn('Could not add logo to continuation page', e);
-                    }
-                    
-                    // handled above
-                }
-            }).save();
             handleActionSuccess('DOWNLOAD', [selectedExam.id]);
         } catch (error) {
             console.error('Erro ao gerar PDF:', error);
             setFeedbackMsg({ type: 'error', text: 'Erro ao gerar PDF. Tente novamente.' });
             setTimeout(() => setFeedbackMsg(null), 3000);
         } finally {
-            laudoRef.current?.classList.remove('pdf-export-mode');
             setGeneratingPdf(false);
         }
     };
