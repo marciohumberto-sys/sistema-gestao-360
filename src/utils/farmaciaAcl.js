@@ -11,6 +11,10 @@ export const canWriteFarmacia = (role) => {
     return ['SUPERADMIN', 'ADMIN', 'GESTOR', 'OPERADOR'].includes(role);
 };
 
+export const canDeleteFarmacia = (role) => {
+    return ['SUPERADMIN', 'ADMIN', 'GESTOR'].includes(role);
+};
+
 export const canManageFarmaciaUsers = (role) => {
     return ['SUPERADMIN', 'ADMIN', 'GESTOR'].includes(role);
 };

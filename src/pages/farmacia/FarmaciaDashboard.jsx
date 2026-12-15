@@ -173,10 +173,10 @@ const FarmaciaDashboard = () => {
     useEffect(() => {
         const fetchFarmaciaKPIs = async () => {
             try {
-                // 1. Buscar items SEM filtro is_active (idêntico à tela de Entradas)
+                // Manter todos os cadastros para identificar movimentações históricas.
                 const { data: items, error: itemsError } = await supabase
                     .from('inventory_items')
-                    .select('id, minimum_stock, category_id, name');
+                    .select('id, minimum_stock, category_id, name, is_active');
 
                 if (itemsError) throw itemsError;
 
@@ -189,7 +189,7 @@ const FarmaciaDashboard = () => {
                 // Fase 3: Batches para Validade
                 const { data: batches } = await supabase.from('item_batches').select('id, expiration_date');
 
-                const validItems = items || [];
+                const validItems = (items || []).filter(item => item.is_active === true);
                 const totalItens = validItems.length;
                 let entradasHoje = 0;
                 let saidasHoje = 0;
@@ -232,7 +232,7 @@ const FarmaciaDashboard = () => {
                     const unitMap = {};
                     const itemExitMap = {};
                     const itemsNameMap = {};
-                    validItems.forEach(i => itemsNameMap[i.id] = i.name);
+                    (items || []).forEach(i => itemsNameMap[i.id] = i.name);
 
                     const balanceByItem = {};
                     const batchBalance = {};
@@ -712,7 +712,7 @@ const FarmaciaDashboard = () => {
                 {/* Título */}
                 <div style={{ flex: 1 }}>
                     <h1 className="farmacia-page-title">Dashboard — Farmácia</h1>
-                    <p className="farmacia-page-subtitle">Centro de comando operacional do estoque hospitalar.</p>
+                    <p className="farmacia-page-subtitle">Centro de comando operacional — dados das unidades autorizadas.</p>
                 </div>
 
                 {/* Gatilho + Painel Flutuante */}

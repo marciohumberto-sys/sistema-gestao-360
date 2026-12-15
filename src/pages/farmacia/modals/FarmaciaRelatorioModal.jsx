@@ -20,12 +20,13 @@ const TITULOS = {
 
 const FarmaciaRelatorioModal = ({ isOpen, onClose, reportType, defaultUnidade }) => {
     const { tenantId } = useTenant();
-    const { unidades } = useFarmacia();
+    const { unidades, isUnitResolved } = useFarmacia();
     const [step, setStep] = useState('params'); // 'params' | 'preview'
     
     // Parâmetros (filtros)
     const [periodo, setPeriodo] = useState('30d');
-    const [unidade, setUnidade] = useState('Todas');
+    const [unidadeSelecionada, setUnidade] = useState('Todas');
+    const unidade = unidades.length === 1 ? unidades[0].label : (unidades.some(u => u.label === unidadeSelecionada) ? unidadeSelecionada : 'Todas');
     const [faixaVencimento, setFaixaVencimento] = useState('60d');
     const [tipoItem, setTipoItem] = useState('Todos');
     const [tipoItemControlado, setTipoItemControlado] = useState('Todos');
@@ -78,6 +79,7 @@ const FarmaciaRelatorioModal = ({ isOpen, onClose, reportType, defaultUnidade })
     if (!isOpen) return null;
 
     const handleGenerate = async () => {
+        if (!isUnitResolved || !unidades.length) return;
         setStep('preview');
         setLoading(true);
         setErrorMsg(null);
@@ -209,7 +211,7 @@ const FarmaciaRelatorioModal = ({ isOpen, onClose, reportType, defaultUnidade })
                                 </div>
 
                                 <div className="farmacia-print-meta">
-                                    <span><strong>Unidade:</strong> {unidade === 'Todas' ? 'Consolidado Geral' : unidade}</span>
+                                    <span><strong>Unidade:</strong> {unidade === 'Todas' ? 'Unidades autorizadas' : unidade}</span>
                                     {exigePeriodoPersonalizado && (
                                         <span><span style={{ margin: '0 8px', color: '#ccc' }}>|</span><strong>Período:</strong> {(() => {
                                             if (!dataInicio || !dataFim) return 'Todos os registros';
@@ -384,17 +386,8 @@ const FarmaciaRelatorioModal = ({ isOpen, onClose, reportType, defaultUnidade })
                             <div className="farmacia-form-group">
                                 <label className="farmacia-form-label">Unidade / Setor</label>
                                 <select className="farmacia-form-input" value={unidade} onChange={e => setUnidade(e.target.value)}>
-                                    <option value="Todas">Todas (Consolidado)</option>
-                                    {unidades && unidades.length > 0 ? (
-                                        unidades.map(u => (
-                                            <option key={u.id} value={u.label}>{u.label}</option>
-                                        ))
-                                    ) : (
-                                        <>
-                                            <option value="UPA">UPA</option>
-                                            <option value="UMSJ">UMSJ</option>
-                                        </>
-                                    )}
+                                    {unidades.length > 1 && <option value="Todas">Unidades autorizadas</option>}
+                                    {unidades.map(u => <option key={u.id} value={u.label}>{u.label}</option>)}
                                 </select>
                             </div>
 
@@ -489,7 +482,7 @@ const FarmaciaRelatorioModal = ({ isOpen, onClose, reportType, defaultUnidade })
 
                         <div style={{ marginTop: '2rem', display: 'flex', gap: '1rem', justifyContent: 'flex-end', paddingTop: '1rem', borderTop: '1px solid var(--border)' }}>
                             <button className="farmacia-modal-btn-cancel-premium" style={{ height: '42px', fontSize: '13px', padding: '0 20px' }} onClick={onClose}>Cancelar / Fechar</button>
-                            <button className="farmacia-btn-primary" style={{ height: '42px', padding: '0 24px' }} onClick={handleGenerate}>Gerar Relatório</button>
+                            <button className="farmacia-btn-primary" style={{ height: '42px', padding: '0 24px' }} disabled={!isUnitResolved || !unidades.length} onClick={handleGenerate}>Gerar Relatório</button>
                         </div>
                     </div>
                 )}
@@ -554,7 +547,7 @@ const FarmaciaRelatorioModal = ({ isOpen, onClose, reportType, defaultUnidade })
                                                 <h4 style={{ margin: 0, fontSize: '0.85rem', color: 'var(--text-muted)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.5px' }}>Antibióticos</h4>
                                                 <p style={{ margin: '2px 0 0', fontSize: '0.75rem', color: 'var(--text-muted)' }}>Total movimentado</p>
                                                 <div style={{ fontSize: '1.5rem', fontWeight: 800, color: 'var(--text-primary)', marginTop: '4px' }}>{totaisAbc.antibioticos.toLocaleString('pt-BR')}</div>
-                                                <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '4px' }}>UPA: {totaisAbc.upaAntibioticos.toLocaleString('pt-BR')} | UMSJ: {totaisAbc.umsjAntibioticos.toLocaleString('pt-BR')}</div>
+                                                <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '4px' }}>{['UPA', 'UMSJ'].filter(nome => unidades.some(u => u.label === nome) && (unidade === 'Todas' || unidade === nome)).map(nome => `${nome}: ${totaisAbc[nome.toLowerCase() + 'Antibioticos'].toLocaleString('pt-BR')}`).join(' | ')}</div>
                                             </div>
                                         </div>
                                         <div style={{ background: '#ffffff', borderRadius: '12px', padding: '1.25rem', display: 'flex', alignItems: 'center', gap: '1rem', border: '1px solid var(--border)', boxShadow: '0 2px 8px rgba(0,0,0,0.04)' }}>
@@ -565,7 +558,7 @@ const FarmaciaRelatorioModal = ({ isOpen, onClose, reportType, defaultUnidade })
                                                 <h4 style={{ margin: 0, fontSize: '0.85rem', color: 'var(--text-muted)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.5px' }}>Psicotrópicos</h4>
                                                 <p style={{ margin: '2px 0 0', fontSize: '0.75rem', color: 'var(--text-muted)' }}>Total movimentado</p>
                                                 <div style={{ fontSize: '1.5rem', fontWeight: 800, color: 'var(--text-primary)', marginTop: '4px' }}>{totaisAbc.psicotropicos.toLocaleString('pt-BR')}</div>
-                                                <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '4px' }}>UPA: {totaisAbc.upaPsicotropicos.toLocaleString('pt-BR')} | UMSJ: {totaisAbc.umsjPsicotropicos.toLocaleString('pt-BR')}</div>
+                                                <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '4px' }}>{['UPA', 'UMSJ'].filter(nome => unidades.some(u => u.label === nome) && (unidade === 'Todas' || unidade === nome)).map(nome => `${nome}: ${totaisAbc[nome.toLowerCase() + 'Psicotropicos'].toLocaleString('pt-BR')}`).join(' | ')}</div>
                                             </div>
                                         </div>
                                     </div>
@@ -734,7 +727,7 @@ const FarmaciaRelatorioModal = ({ isOpen, onClose, reportType, defaultUnidade })
 
                                             const excelMetadata = {
                                                 relatorio: TITULOS[reportType] || 'Relatório Gerencial',
-                                                unidade: unidade === 'Todas' ? 'Consolidado Geral' : unidade,
+                                                unidade: unidade === 'Todas' ? 'Unidades autorizadas' : unidade,
                                                 periodo: periodoLabel
                                             };
                                             

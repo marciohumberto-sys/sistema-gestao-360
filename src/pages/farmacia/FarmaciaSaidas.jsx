@@ -87,7 +87,7 @@ const FarmaciaSaidas = () => {
     const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
     const hasAccess = canAccessFarmacia(role, '/farmacia/saidas');
 
-    const { setOpenModal, unidadeAtiva, dataRefreshKey } = useFarmacia();
+    const { setOpenModal, unidadeAtiva, dataRefreshKey, unidades, isUnitResolved } = useFarmacia();
     const [searchParams, setSearchParams] = useSearchParams();
 
     // Inicialização dos filtros feita UMA vez, lendo a URL atual.
@@ -96,7 +96,8 @@ const FarmaciaSaidas = () => {
 
     const [busca, setBusca]             = useState(initialFilters.current.busca);
     const [periodoFiltro, setPeriodo]   = useState(initialFilters.current.periodo);
-    const [unidadeFiltro, setUnidade]   = useState(initialFilters.current.unidade);
+    const [unidadeSelecionada, setUnidade]   = useState(initialFilters.current.unidade);
+    const unidadeFiltro = unidades.some(u => u.label === unidadeSelecionada) ? unidadeSelecionada : 'Todas';
     const [dataInicio, setDataInicio]   = useState(initialFilters.current.dataInicio);
     const [dataFim, setDataFim]         = useState(initialFilters.current.dataFim);
 
@@ -428,9 +429,8 @@ const FarmaciaSaidas = () => {
                             value={unidadeFiltro}
                             onChange={e => setUnidade(e.target.value)}
                         >
-                            <option value="Todas">Unidade: Todas</option>
-                            <option value="UPA">UPA</option>
-                            <option value="UMSJ">UMSJ</option>
+                            <option value="Todas">Unidades autorizadas</option>
+                            {unidades.map(u => <option key={u.id} value={u.label}>{u.label}</option>)}
                         </select>
                         <ChevronDown size={14} style={{
                             position: 'absolute', right: '12px', top: '50%',

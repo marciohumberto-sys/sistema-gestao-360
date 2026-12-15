@@ -1,8 +1,8 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { Search, Package, AlertTriangle, XCircle, Calendar, ChevronDown, Plus, Minus, Menu, ArrowUpDown, Ban, Pencil } from 'lucide-react';
+import { Search, Package, AlertTriangle, XCircle, Calendar, ChevronDown, Plus, Minus, Menu, ArrowUpDown, Ban, Pencil, Trash2 } from 'lucide-react';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
-import { canAccessFarmacia, canWriteFarmacia } from '../../utils/farmaciaAcl';
+import { canAccessFarmacia, canWriteFarmacia, canDeleteFarmacia } from '../../utils/farmaciaAcl';
 import { supabase } from '../../lib/supabase';
 import { useFarmacia } from './FarmaciaContext';
 import FarmaciaUnitBadge from './FarmaciaUnitBadge';
@@ -25,12 +25,15 @@ const FarmaciaEstoque = () => {
     const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
     const hasAccess = canAccessFarmacia(role, '/farmacia/estoque');
 
-    const { unidadeAtiva, setOpenModal, dataRefreshKey } = useFarmacia();
+    const { unidadeAtiva, unidades, isUnitResolved, setOpenModal, dataRefreshKey, triggerDataRefresh } = useFarmacia();
     const [animated, setAnimated] = useState(false);
     
     // Modal Edit State
     const [editModalOpen, setEditModalOpen] = useState(false);
     const [itemToEdit, setItemToEdit] = useState(null);
+    const [itemToDelete, setItemToDelete] = useState(null);
+    const [isDeleting, setIsDeleting] = useState(false);
+    const [deleteError, setDeleteError] = useState('');
 
     const [busca, setBusca] = useState('');
     // Filtro de unidade inicia sempre em 'Todos' (consolidado). Nunca herda o seletor global.
@@ -43,10 +46,47 @@ const FarmaciaEstoque = () => {
 
     const [rawData, setRawData] = useState({ items: [], movements: [], batches: [], units: [] });
     const [isLoading, setIsLoading] = useState(true);
+    const tenantId = tenantLink?.tenant_id;
+    const activeTenantUnits = rawData.units.filter(u => u.is_active === true);
+    const visibleUnits = useMemo(() => rawData.units.filter(u => isSuperAdmin || unidades.some(scope => scope.id === u.id)), [rawData.units, isSuperAdmin, unidades]);
+    const visibleUnitIds = useMemo(() => new Set(visibleUnits.map(u => u.id)), [visibleUnits]);
+    const effectiveUnidadeFiltro = visibleUnits.some(u => u.name === unidadeFiltro) ? unidadeFiltro : 'Todos';
+    const canDeleteItem = Boolean(tenantId && isUnitResolved && canDeleteFarmacia(role) && (
+        isSuperAdmin || (activeTenantUnits.length > 0 && activeTenantUnits.every(u => unidades.some(scope => scope.id === u.id)))
+    ));
+
+    const confirmDeleteItem = async () => {
+        if (!itemToDelete || !canDeleteItem || isDeleting || isLoading) return;
+        setIsDeleting(true);
+        setDeleteError('');
+        try {
+            // O banco valida perfil, cobertura das unidades e saldos reais.
+            const { data, error } = await supabase.from('inventory_items')
+                .update({ is_active: false })
+                .eq('id', itemToDelete.id)
+                .eq('tenant_id', tenantId)
+                .eq('is_active', true)
+                .select('id, is_active')
+                .single();
+            if (error) throw error;
+            if (!data || data.id !== itemToDelete.id || data.is_active !== false) {
+                throw new Error('Não foi possível confirmar a inativação. Atualize o estoque e tente novamente.');
+            }
+            setRawData(prev => ({ ...prev, items: prev.items.filter(i => i.id !== data.id) }));
+            setItemFoco(prev => prev?.id === data.id ? null : prev);
+            setItemToDelete(null);
+            triggerDataRefresh();
+        } catch (error) {
+            setDeleteError(error?.message || 'Não foi possível excluir o item.');
+        } finally {
+            setIsDeleting(false);
+        }
+    };
 
     // Fetch Supabase Data — recarrega sempre que dataRefreshKey muda (modal salvo)
     useEffect(() => {
-        const PAGE_SIZE = 5000;
+        if (!tenantId) return;
+        const PAGE_SIZE = 1000;
 
         const fetchAllMovements = async () => {
             let allMovs = [];
@@ -56,6 +96,8 @@ const FarmaciaEstoque = () => {
                 const { data: page, error } = await supabase
                     .from('stock_movements')
                     .select('id, inventory_item_id, movement_type, quantity, batch_id, unit_id, created_at, created_by')
+                    .eq('tenant_id', tenantId)
+                    .order('id', { ascending: true })
                     .range(from, from + PAGE_SIZE - 1);
                 if (error) { console.error('[Estoque] Erro na paginação de movimentos:', error); break; }
                 if (!page || page.length === 0) { done = true; break; }
@@ -74,9 +116,9 @@ const FarmaciaEstoque = () => {
                     { data: batches },
                     { data: units }
                 ] = await Promise.all([
-                    supabase.from('inventory_items').select('id, name, code, item_form, minimum_stock, is_active, item_type, category_id, unit_of_measure, controls_batch, controls_expiration, notes'),
-                    supabase.from('item_batches').select('id, inventory_item_id, expiration_date, batch_number'),
-                    supabase.from('units').select('id, name')
+                    supabase.from('inventory_items').select('id, name, code, item_form, minimum_stock, is_active, item_type, category_id, unit_of_measure, controls_batch, controls_expiration, notes').eq('tenant_id', tenantId),
+                    supabase.from('item_batches').select('id, inventory_item_id, expiration_date, batch_number').eq('tenant_id', tenantId),
+                    supabase.from('units').select('id, name, is_active').eq('tenant_id', tenantId)
                 ]);
 
                 const movements = await fetchAllMovements();
@@ -108,21 +150,19 @@ const FarmaciaEstoque = () => {
             }
         };
         fetchRealData();
-    }, [dataRefreshKey]);
+    }, [dataRefreshKey, tenantId]);
 
     // Calcula os saldos isolados com base na UNIDADE selecionada (ou Todos)
     const baseEstoque = useMemo(() => {
         const { items, movements, batches, units } = rawData;
-        if (!items.length) return [];
+        if (!items.length || !isUnitResolved || !visibleUnitIds.size) return [];
 
         const unitMap = {}; 
         units.forEach(u => unitMap[u.name.toUpperCase()] = u.id);
-        const mappedUnitId = unidadeFiltro !== 'Todos' ? unitMap[unidadeFiltro.toUpperCase()] : null;
+        const mappedUnitId = effectiveUnidadeFiltro !== 'Todos' ? unitMap[effectiveUnidadeFiltro.toUpperCase()] : null;
 
         // Isola as movimentações pela unidade do filtro, se selecionado!
-        const validMovements = mappedUnitId 
-            ? movements.filter(m => m.unit_id === mappedUnitId)
-            : movements;
+        const validMovements = movements.filter(m => visibleUnitIds.has(m.unit_id) && (!mappedUnitId || m.unit_id === mappedUnitId));
 
         // Mapea o balanço e cruza com vencimentos
         const itemBalance = {};
@@ -169,11 +209,11 @@ const FarmaciaEstoque = () => {
                 estoqueAtual: bAtual,
                 estoqueMinimo: bMinimo,
                 validade: minDateObj,
-                setor: unidadeFiltro !== 'Todos' ? unidadeFiltro : 'Consolidado',
+                setor: effectiveUnidadeFiltro !== 'Todos' ? effectiveUnidadeFiltro : (visibleUnits.length === 1 ? visibleUnits[0].name : 'Consolidado'),
                 status: status
             };
         });
-    }, [rawData, unidadeFiltro]);
+    }, [rawData, effectiveUnidadeFiltro, isUnitResolved, visibleUnitIds, visibleUnits]);
 
     const METRICAS = useMemo(() => ({
         totalItens: baseEstoque.length,
@@ -299,12 +339,11 @@ const FarmaciaEstoque = () => {
                         <select
                             className="farmacia-filter-select"
                             style={{ width: '100%', paddingRight: '2.5rem', appearance: 'none' }}
-                            value={unidadeFiltro}
+                            value={effectiveUnidadeFiltro}
                             onChange={e => setUnidadeFiltro(e.target.value)}
                         >
-                            <option value="Todos">Unidade: Todas (Consolidado)</option>
-                            <option value="UPA">UPA</option>
-                            <option value="UMSJ">UMSJ</option>
+                            <option value="Todos">Unidades autorizadas</option>
+                            {visibleUnits.map(u => <option key={u.id} value={u.name}>{u.name}</option>)}
                         </select>
                         <ChevronDown size={14} style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)', pointerEvents: 'none' }} />
                     </div>
@@ -353,17 +392,17 @@ const FarmaciaEstoque = () => {
                 <div className="farmacia-table-wrapper" style={{ border: 'none', borderRadius: '0 0 var(--radius) var(--radius)', overflowX: 'hidden', maxWidth: '100%', width: '100%' }}>
                     <table className="farmacia-table" style={{ tableLayout: 'fixed', width: '100%', maxWidth: '100%' }}>
                         <colgroup>
-                            <col style={{ width: '28%' }} />
+                            <col style={{ width: '24%' }} />
                             <col style={{ width: '13%' }} />
                             <col style={{ width: '11%' }} />
                             <col style={{ width: '14%' }} />
                             <col style={{ width: '8%' }} />
                             <col style={{ width: '14%' }} />
-                            <col style={{ width: '12%' }} />
+                            <col style={{ width: '16%' }} />
                         </colgroup>
                         <thead>
                             <tr>
-                                <th onClick={() => handleSort('descricao')} style={{ cursor: 'pointer', width: '28%' }}>
+                                <th onClick={() => handleSort('descricao')} style={{ cursor: 'pointer', width: '24%' }}>
                                     <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                                         Medicamento <ArrowUpDown size={12} style={{ opacity: sortFiltro.startsWith('descricao') ? 1 : 0.3 }} />
                                     </div>
@@ -386,7 +425,7 @@ const FarmaciaEstoque = () => {
                                 </th>
                                 <th style={{ width: '8%' }}>Unidade</th>
                                 <th style={{ width: '14%' }}>Status</th>
-                                <th style={{ textAlign: 'right', width: '12%' }}>Ações</th>
+                                <th style={{ textAlign: 'right', width: '16%' }}>Ações</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -549,6 +588,15 @@ const FarmaciaEstoque = () => {
                                                             <Pencil size={16} />
                                                             <span className="premium-tooltip">Editar produto</span>
                                                         </button>
+                                                        {canDeleteItem && (
+                                                            <button type="button" className="farmacia-action-icon" style={{ color: '#dc2626' }} title="Excluir item" aria-label={`Excluir ${item.descricao}`} disabled={isLoading || isDeleting} onClick={e => {
+                                                                e.stopPropagation();
+                                                                setDeleteError('');
+                                                                setItemToDelete(item);
+                                                            }}>
+                                                                <Trash2 size={16} />
+                                                            </button>
+                                                        )}
                                                     </div>
                                                 ) : (
                                                     <div style={{ display: 'flex', justifyContent: 'flex-end', whiteSpace: 'nowrap' }}>
@@ -625,9 +673,9 @@ const FarmaciaEstoque = () => {
                                         // Unit aware history
                                         const { movements, batches, units } = rawData;
                                         const unitMap = {}; units.forEach(u => unitMap[u.name.toUpperCase()] = u.id);
-                                        const targetUnitId = unidadeFiltro !== 'Todos' ? unitMap[unidadeFiltro.toUpperCase()] : null;
+                                        const targetUnitId = effectiveUnidadeFiltro !== 'Todos' ? unitMap[effectiveUnidadeFiltro.toUpperCase()] : null;
                                         
-                                        const historicoItem = movements.filter(m => m.inventory_item_id === itemFoco.id && (!targetUnitId || m.unit_id === targetUnitId)).slice(0, 2);
+                                        const historicoItem = movements.filter(m => m.inventory_item_id === itemFoco.id && visibleUnitIds.has(m.unit_id) && (!targetUnitId || m.unit_id === targetUnitId)).slice(0, 2);
 
                                         if (historicoItem.length === 0) return <div style={{ padding: '1rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>Nenhuma movimentação encontrada.</div>;
 
@@ -657,6 +705,27 @@ const FarmaciaEstoque = () => {
                                     })()}
                                 </div>
                             </div>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {itemToDelete && (
+                <div className="farmacia-modal-overlay" onClick={() => { if (!isDeleting) setItemToDelete(null); }}>
+                    <div className="farmacia-modal-content" role="dialog" aria-modal="true" aria-labelledby="farmacia-excluir-titulo" style={{ width: '480px', maxWidth: '90vw' }} onClick={e => e.stopPropagation()}>
+                        <div className="farmacia-modal-header">
+                            <h2 id="farmacia-excluir-titulo" className="farmacia-modal-title">Excluir item?</h2>
+                            <button type="button" className="farmacia-modal-close" aria-label="Fechar" disabled={isDeleting} onClick={() => setItemToDelete(null)}><XCircle size={20} /></button>
+                        </div>
+                        <div style={{ padding: '1.5rem', fontSize: '0.9rem', lineHeight: 1.5, display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                            <p style={{ margin: 0 }}>Deseja realmente excluir o item <strong>{itemToDelete.descricao}</strong>{itemToDelete.codigo ? ` (${itemToDelete.codigo})` : ''}?</p>
+                            <p style={{ margin: 0 }}>O item será removido da listagem de estoque de todas as unidades do município, mas seu histórico de movimentações será preservado.</p>
+                            <p style={{ margin: 0, padding: '0.75rem', borderRadius: '6px', background: '#fffbeb', color: '#92400e' }}>A exclusão só será permitida se o saldo estiver zerado em todas as unidades.</p>
+                            {deleteError && <p role="alert" style={{ margin: 0, color: '#b91c1c' }}>{deleteError}</p>}
+                        </div>
+                        <div className="farmacia-modal-footer">
+                            <button type="button" className="farmacia-modal-btn-cancel" disabled={isDeleting} onClick={() => setItemToDelete(null)}>Cancelar</button>
+                            <button type="button" className="farmacia-modal-btn-confirm" style={{ background: '#dc2626', opacity: isDeleting ? 0.6 : 1 }} disabled={isDeleting || isLoading || !canDeleteItem} onClick={confirmDeleteItem}>{isDeleting ? 'Excluindo...' : 'Excluir item'}</button>
                         </div>
                     </div>
                 </div>

@@ -31,12 +31,13 @@ const TipoBadge = ({ tipo }) => {
 };
 
 const FarmaciaMovimentacoes = () => {
-    const { unidadeAtiva } = useFarmacia();
+    const { unidadeAtiva, unidades, isUnitResolved } = useFarmacia();
     const [busca, setBusca] = useState('');
     const [tipoFiltro, setTipoFiltro] = useState('Todos os tipos');
     const [periodoFiltro, setPeriodoFiltro] = useState('Hoje');
     // Filtro de unidade inicia sempre em 'Todas' (consolidado). Nunca herda o seletor global.
-    const [setorFiltro, setSetorFiltro] = useState('Todas');
+    const [unidadeSelecionada, setSetorFiltro] = useState('Todas');
+    const setorFiltro = unidades.some(u => u.label === unidadeSelecionada) ? unidadeSelecionada : 'Todas';
     const [sortConfig, setSortConfig] = useState({ key: 'data', direction: 'desc' });
 
     const [rawData, setRawData] = useState({ items: [], movements: [], units: [] });
@@ -281,9 +282,8 @@ const FarmaciaMovimentacoes = () => {
                             value={setorFiltro}
                             onChange={e => setSetorFiltro(e.target.value)}
                         >
-                            <option value="Todas">Unidade: Todas</option>
-                            <option value="UPA">UPA</option>
-                            <option value="UMSJ">UMSJ</option>
+                            <option value="Todas">Unidades autorizadas</option>
+                            {unidades.map(u => <option key={u.id} value={u.label}>{u.label}</option>)}
                         </select>
                         <ChevronDown size={14} style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)', pointerEvents: 'none' }} />
                     </div>

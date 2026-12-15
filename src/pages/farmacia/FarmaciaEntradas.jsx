@@ -13,11 +13,12 @@ const FarmaciaEntradas = () => {
     const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
     const hasAccess = canAccessFarmacia(role, '/farmacia/entradas');
 
-    const { setOpenModal, unidadeAtiva, lastAddedId, dataRefreshKey } = useFarmacia();
+    const { setOpenModal, unidadeAtiva, lastAddedId, dataRefreshKey, unidades, isUnitResolved } = useFarmacia();
     const [busca, setBusca] = useState('');
     const [periodoFiltro, setPeriodoFiltro] = useState('Hoje');
     // Filtro de unidade inicia sempre em 'Todas' (consolidado). Nunca herda o seletor global.
-    const [unidadeFiltro, setUnidadeFiltro] = useState('Todas');
+    const [unidadeSelecionada, setUnidadeFiltro] = useState('Todas');
+    const unidadeFiltro = unidades.some(u => u.label === unidadeSelecionada) ? unidadeSelecionada : 'Todas';
     const [sortConfig, setSortConfig] = useState({ key: 'data', direction: 'desc' });
     const [selectedEntry, setSelectedEntry] = useState(null);
 
@@ -398,9 +399,8 @@ const FarmaciaEntradas = () => {
                             value={unidadeFiltro}
                             onChange={e => setUnidadeFiltro(e.target.value)}
                         >
-                            <option value="Todas">Unidade: Todas (Consolidado)</option>
-                            <option value="UPA">UPA</option>
-                            <option value="UMSJ">UMSJ</option>
+                            <option value="Todas">Unidades autorizadas</option>
+                            {unidades.map(u => <option key={u.id} value={u.label}>{u.label}</option>)}
                         </select>
                         <ChevronDown size={14} style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)', pointerEvents: 'none' }} />
                     </div>

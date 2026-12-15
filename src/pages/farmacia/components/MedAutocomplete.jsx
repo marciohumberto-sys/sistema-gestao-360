@@ -60,6 +60,7 @@ const MedAutocomplete = ({ value, onSelect, placeholder = 'Buscar medicamento / 
                 const { data } = await supabase
                     .from('inventory_items')
                     .select('id, name, code')
+                    .eq('is_active', true)
                     .or(`name.ilike.%${busca}%,code.ilike.%${busca}%`)
                     .limit(10);
                 
