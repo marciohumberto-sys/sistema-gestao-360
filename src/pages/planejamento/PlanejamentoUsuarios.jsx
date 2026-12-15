@@ -177,6 +177,7 @@ const PlanejamentoUsuarios = () => {
 
     const handleSave = async (e) => {
         e.preventDefault();
+        if (!['SUPERADMIN', 'ADMIN', 'GESTOR'].includes(role)) return;
         if (!formData.name || !formData.name.trim()) {
             alert("Preencha o nome completo.");
             return;
@@ -202,7 +203,7 @@ const PlanejamentoUsuarios = () => {
             
             const payload = { 
                 ...formData, 
-                email: emailParsed 
+                email: editingUser && extractLogin(editingUser.email) === loginParsed ? editingUser.email : emailParsed 
             };
 
             if (editingUser) {
@@ -212,7 +213,7 @@ const PlanejamentoUsuarios = () => {
             } else {
                 const tenantId = await getCurrentTenantId();
                 await createPlanejamentoUser(tenantId, payload);
-                setToast('Usuário criado com sucesso. Senha inicial: Plan@123');
+                setToast('Usuário criado com sucesso!');
             }
             
             await carregarDados();
@@ -238,7 +239,7 @@ const PlanejamentoUsuarios = () => {
             await togglePlanejamentoUserStatus(tenantLinkId, novoIsActive);
         } catch (e) {
             console.error(e);
-            alert('Falha ao atualizar status.');
+            alert(e.message || 'Falha ao atualizar status.');
             setUsuarios(prev => prev.map(u => u.id === user.id ? { ...u, status: user.status } : u));
         }
     };
@@ -297,13 +298,13 @@ const PlanejamentoUsuarios = () => {
         setDeletingId(userToDelete.id);
         try {
             await deletePlanejamentoUser(userToDelete);
-            setToast('Usuário removido com sucesso!');
+            setToast('Acesso ao módulo removido com sucesso!');
             setIsDeleteModalOpen(false);
             setUserToDelete(null);
             await carregarDados();
         } catch (e) {
             console.error(e);
-            alert('Erro ao excluir usuário.');
+            alert(e.message || 'Erro ao remover acesso.');
         } finally {
             setDeletingId(null);
             setTimeout(() => setToast(false), 3000);
@@ -332,7 +333,7 @@ const PlanejamentoUsuarios = () => {
                     <h1 className="farmacia-page-title">Usuários do Planejamento</h1>
                     <p className="farmacia-page-subtitle">Gerencie as contas de acesso e permissões do módulo estratégico.</p>
                 </div>
-                {canWritePlanejamento(role) && (
+                {(canWritePlanejamento(role) && ['SUPERADMIN', 'ADMIN', 'GESTOR'].includes(role)) && (
                     <button className="farmacia-btn-primary" onClick={() => openModal()}>
                         <Plus size={18} /> Novo Usuário
                     </button>
@@ -509,14 +510,14 @@ const PlanejamentoUsuarios = () => {
                                         <td style={{ textAlign: 'center', verticalAlign: 'middle' }}>
                                             <div style={{ display: 'flex', justifyContent: 'center' }}>
                                                 <div
-                                                    onClick={() => canWritePlanejamento(role) && toggleStatusHandler(user)}
+                                                    onClick={() => (canWritePlanejamento(role) && ['SUPERADMIN', 'ADMIN', 'GESTOR'].includes(role)) && toggleStatusHandler(user)}
                                                     style={{
                                                         width: '44px', height: '24px', borderRadius: '12px', boxSizing: 'border-box',
                                                         background: user.status === 'ATIVO' ? '#059669' : '#94a3b8',
                                                         display: 'inline-flex', alignItems: 'center',
-                                                        position: 'relative', cursor: canWritePlanejamento(role) ? 'pointer' : 'not-allowed', transition: 'background-color 0.25s ease-in-out',
+                                                        position: 'relative', cursor: (canWritePlanejamento(role) && ['SUPERADMIN', 'ADMIN', 'GESTOR'].includes(role)) ? 'pointer' : 'not-allowed', transition: 'background-color 0.25s ease-in-out',
                                                         margin: 0, padding: 0,
-                                                        opacity: canWritePlanejamento(role) ? 1 : 0.6
+                                                        opacity: (canWritePlanejamento(role) && ['SUPERADMIN', 'ADMIN', 'GESTOR'].includes(role)) ? 1 : 0.6
                                                     }}
                                                 >
                                                     <div style={{
@@ -530,22 +531,22 @@ const PlanejamentoUsuarios = () => {
                                         </td>
                                         <td style={{ textAlign: 'center' }}>
                                             <div style={{ display: 'flex', gap: '6px', justifyContent: 'center' }}>
-                                                {canWritePlanejamento(role) && (
+                                                {(canWritePlanejamento(role) && ['SUPERADMIN', 'ADMIN', 'GESTOR'].includes(role)) && (
                                                     <button className="farmacia-action-icon" onClick={() => openModal(user)}>
                                                         <Edit2 size={16} />
                                                         <span className="premium-tooltip">Editar Usuário</span>
                                                     </button>
                                                 )}
-                                                {canWritePlanejamento(role) && isSuperAdmin && (user.auth_user_id || user.user_id) && ((user.auth_user_id || user.user_id) !== authUser?.id) && (
+                                                {(canWritePlanejamento(role) && ['SUPERADMIN', 'ADMIN', 'GESTOR'].includes(role)) && isSuperAdmin && (user.auth_user_id || user.user_id) && ((user.auth_user_id || user.user_id) !== authUser?.id) && (
                                                     <button className="farmacia-action-icon" onClick={() => handleResetPassword(user)} style={{ color: '#0ea5e9' }}>
                                                         <KeyRound size={16} />
                                                         <span className="premium-tooltip">Redefinir senha</span>
                                                     </button>
                                                 )}
-                                                {canWritePlanejamento(role) && (
+                                                {(canWritePlanejamento(role) && ['SUPERADMIN', 'ADMIN', 'GESTOR'].includes(role)) && (
                                                     <button className="farmacia-action-icon" onClick={() => handleDeleteUser(user)}>
                                                         <UserX size={16} />
-                                                        <span className="premium-tooltip">Excluir Usuário</span>
+                                                        <span className="premium-tooltip">Remover acesso</span>
                                                     </button>
                                                 )}
                                             </div>
@@ -683,11 +684,11 @@ const PlanejamentoUsuarios = () => {
                 <div className="farmacia-modal-confirm-overlay">
                     <div className="farmacia-modal-confirm-card">
                         <div className="farmacia-modal-confirm-header">
-                            <h2 className="farmacia-modal-confirm-title">Excluir usuário</h2>
+                            <h2 className="farmacia-modal-confirm-title">Remover acesso</h2>
                         </div>
                         <div className="farmacia-modal-confirm-body">
                             <p className="farmacia-modal-confirm-msg">
-                                Deseja realmente excluir o usuário <strong>{userToDelete?.name}</strong>?
+                                Deseja realmente remover o acesso de <strong>{userToDelete?.name}</strong>?
                             </p>
                             <p className="farmacia-modal-confirm-warning">
                                 Essa ação removerá o acesso deste usuário ao módulo Planejamento.
@@ -706,7 +707,7 @@ const PlanejamentoUsuarios = () => {
                                 onClick={confirmDeletion}
                                 disabled={!!deletingId}
                             >
-                                {deletingId ? 'Excluindo...' : 'Confirmar Exclusão'}
+                                {deletingId ? 'Removendo...' : 'Confirmar remoção'}
                             </button>
                         </div>
                     </div>

@@ -202,7 +202,7 @@ const LaboratorioUsuarios = () => {
             await toggleLaboratorioUserStatus(tenantLinkId, novoIsActive);
         } catch (e) {   
             console.error(e);
-            showAlert('Erro de Conexão', 'Falha ao atualizar o status na nuvem.', 'error');
+            showAlert('Erro de Conexão', e.message || 'Falha ao atualizar o status.', 'error');
             setUsuarios(prev => prev.map(u => u.id === user.id ? { ...u, status: user.status } : u));
         }
     };
@@ -224,7 +224,7 @@ const LaboratorioUsuarios = () => {
         setDeletingId(userToDelete.id);
         try {
             await deleteLaboratorioUser(userToDelete);
-            setToast('Usuário excluído com sucesso!');
+            setToast('Acesso ao módulo removido com sucesso!');
             setIsDeleteModalOpen(false);
             setUserToDelete(null);
             await carregarUsuarios();
@@ -308,7 +308,7 @@ const LaboratorioUsuarios = () => {
         const trimmedLogin = formData.login.trim().toLowerCase();
         const emailParsed = trimmedLogin === 'marcio.humberto' ? 'marcio.humberto@gmail.com' : `${trimmedLogin}@laboratorio.local`;
         
-        const payload = { ...formData, email: emailParsed };
+        const payload = { ...formData, email: editingUser && editingUser.email?.split('@')[0].toLowerCase() === trimmedLogin ? editingUser.email : emailParsed };
         delete payload.login;
         delete payload.crbm;
         delete payload.signatureFile;
@@ -322,7 +322,7 @@ const LaboratorioUsuarios = () => {
             if (editingUser) {
                 const targetId = editingUser.user_tenant_id || editingUser.id;
                 await updateLaboratorioUser(targetId, payload);
-                finalUserId = editingUser.id;
+                finalUserId = editingUser.user_id || editingUser.id;
             } else {
                 const result = await createLaboratorioUser(tenantId, payload);
                 finalUserId = result.user_id;
@@ -550,7 +550,7 @@ const LaboratorioUsuarios = () => {
                                                     <KeyRound size={16} />
                                                 </button>
                                             )}
-                                            <button className="lab-action-icon" onClick={() => handleDeleteUser(user)} title="Excluir" style={{ color: '#ef4444' }}>
+                                            <button className="lab-action-icon" onClick={() => handleDeleteUser(user)} title="Remover acesso" style={{ color: '#ef4444' }}>
                                                 <UserX size={16} />
                                             </button>
                                         </td>
@@ -712,12 +712,12 @@ const LaboratorioUsuarios = () => {
                         <div style={{ background: '#fee2e2', color: '#ef4444', width: '48px', height: '48px', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 1rem' }}>
                             <AlertTriangle size={24} />
                         </div>
-                        <h3 style={{ fontSize: '1.25rem', fontWeight: 700, margin: '0 0 0.5rem' }}>Excluir Usuário</h3>
-                        <p style={{ color: '#64748b', margin: '0 0 1.5rem' }}>Deseja realmente excluir <strong>{userToDelete?.name}</strong>? Esta ação removerá o acesso ao módulo Laboratório.</p>
+                        <h3 style={{ fontSize: '1.25rem', fontWeight: 700, margin: '0 0 0.5rem' }}>Remover acesso</h3>
+                        <p style={{ color: '#64748b', margin: '0 0 1.5rem' }}>Deseja realmente remover o acesso de <strong>{userToDelete?.name}</strong>? Esta ação removerá o acesso ao módulo Laboratório.</p>
                         <div style={{ display: 'flex', gap: '1rem' }}>
                             <button onClick={() => setIsDeleteModalOpen(false)} style={{ flex: 1, padding: '10px', borderRadius: '8px', border: '1px solid #e2e8f0', background: '#fff', fontWeight: 600, cursor: 'pointer' }}>Cancelar</button>
                             <button onClick={confirmDeletion} disabled={deletingId} style={{ flex: 1, padding: '10px', borderRadius: '8px', border: 'none', background: '#ef4444', color: '#fff', fontWeight: 600, cursor: 'pointer' }}>
-                                {deletingId ? 'Excluindo...' : 'Excluir'}
+                                {deletingId ? 'Removendo...' : 'Remover acesso'}
                             </button>
                         </div>
                     </div>

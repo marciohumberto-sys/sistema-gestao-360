@@ -61,6 +61,7 @@ const ComprasUsuarios = () => {
 
     // ── Toast
     const [toast, setToast] = useState(false);
+    const [errorToast, setErrorToast] = useState(null);
 
     // ── Form state
     const [formData, setFormData] = useState({
@@ -109,11 +110,12 @@ const ComprasUsuarios = () => {
         setIsModalOpen(true);
     };
 
-    const closeModal = () => setIsModalOpen(false);
+    const closeModal = () => { setIsModalOpen(false); setErrorToast(null); };
 
     /* ── Toggle status ────────────────────────────────────────── */
     const toggleStatusHandler = async (user) => {
         if (!canWrite) return;
+        setErrorToast(null);
         const tenantLinkId = user.user_tenant_id || user.id;
         const novoStatus   = user.status === 'ATIVO' ? 'INATIVO' : 'ATIVO';
         const novoIsActive = novoStatus === 'ATIVO';
@@ -125,7 +127,7 @@ const ComprasUsuarios = () => {
             await toggleComprasUserStatus(tenantLinkId, novoIsActive);
         } catch (e) {
             console.error(e);
-            alert('Falha ao atualizar o status na nuvem.');
+            setErrorToast(e.message || 'Falha ao atualizar o status.');
             setUsuarios(prev => prev.map(u => u.id === user.id ? { ...u, status: user.status } : u));
         }
     };
@@ -139,16 +141,17 @@ const ComprasUsuarios = () => {
     const confirmDeletion = async () => {
         if (!canWrite) return;
         if (!userToDelete || deletingId) return;
+        setErrorToast(null);
         setDeletingId(userToDelete.id);
         try {
             await deleteComprasUser(userToDelete);
-            setToast('Usuário excluído com sucesso!');
+            setToast('Acesso ao módulo removido com sucesso!');
             setIsDeleteModalOpen(false);
             setUserToDelete(null);
             await carregarDados();
         } catch (e) {
             console.error(e);
-            alert('Erro ao excluir o usuário: ' + (e.message || 'Falha na comunicação com o servidor.'));
+            setErrorToast('Erro ao excluir o usuário: ' + (e.message || 'Falha na comunicação com o servidor.'));
         } finally {
             setDeletingId(null);
             setTimeout(() => setToast(false), 3000);
@@ -160,6 +163,7 @@ const ComprasUsuarios = () => {
         e.preventDefault();
         if (!canWrite) return;
         if (isSaving) return;
+        setErrorToast(null);
         setIsSaving(true);
 
         const trimmedLogin  = formData.login.trim().toLowerCase();
@@ -167,7 +171,7 @@ const ComprasUsuarios = () => {
             ? 'marcio.humberto@gmail.com'
             : `${trimmedLogin}@compras.local`;
 
-        const payload = { ...formData, email: emailParsed };
+        const payload = { ...formData, email: editingUser && editingUser.email?.split('@')[0].toLowerCase() === trimmedLogin ? editingUser.email : emailParsed };
         delete payload.login;
 
         try {
@@ -180,10 +184,10 @@ const ComprasUsuarios = () => {
             }
             await carregarDados();
             closeModal();
-            setToast(editingUser ? 'Usuário atualizado com sucesso!' : 'Usuário criado com sucesso. Senha inicial: Admin@123');
+            setToast(editingUser ? 'Usuário atualizado com sucesso!' : 'Usuário criado com sucesso!');
         } catch (e) {
             console.error(e);
-            alert('Erro ao salvar o usuário: ' + (e.message || 'Falha de comunicação.'));
+            setErrorToast('Erro ao salvar o usuário: ' + (e.message || 'Falha de comunicação.'));
         } finally {
             setIsSaving(false);
             setTimeout(() => setToast(false), 3000);
@@ -466,7 +470,7 @@ const ComprasUsuarios = () => {
                                                     style={{ opacity: deletingId === user.id ? 0.5 : 1, cursor: deletingId === user.id ? 'not-allowed' : 'pointer' }}
                                                 >
                                                     <UserX size={16} />
-                                                    <span className="premium-tooltip">Excluir Usuário</span>
+                                                    <span className="premium-tooltip">Remover acesso</span>
                                                 </button>
                                                 )}
                                             </div>
@@ -632,6 +636,22 @@ const ComprasUsuarios = () => {
                 </div>
             )}
 
+            {errorToast && (
+                <div role="alert" style={{
+                    position: 'fixed', bottom: '2rem', right: '2rem', background: '#b91c1c', color: '#fff',
+                    padding: '12px 20px', borderRadius: '8px', boxShadow: '0 10px 25px rgba(185,28,28,0.3)',
+                    display: 'flex', alignItems: 'center', gap: '10px', fontSize: '0.95rem', fontWeight: 600,
+                    maxWidth: 'min(460px, calc(100vw - 4rem))', zIndex: 10000
+                }}>
+                    <AlertTriangle size={20} style={{ flexShrink: 0 }} />
+                    <span>{errorToast}</span>
+                    <button type="button" aria-label="Fechar mensagem" onClick={() => setErrorToast(null)}
+                        style={{ border: 0, background: 'transparent', color: '#fff', cursor: 'pointer', display: 'flex' }}>
+                        <XCircle size={20} />
+                    </button>
+                </div>
+            )}
+
             {/* ── Toast ──────────────────────────────────────────────── */}
             {toast && (
                 <div style={{
@@ -652,14 +672,14 @@ const ComprasUsuarios = () => {
                             <div style={{ padding: '8px', borderRadius: '10px', background: 'rgba(239,68,68,0.1)', color: '#ef4444', display: 'flex' }}>
                                 <AlertTriangle size={20} />
                             </div>
-                            <h2 className="farmacia-modal-confirm-title">Excluir usuário</h2>
+                            <h2 className="farmacia-modal-confirm-title">Remover acesso</h2>
                         </div>
                         <div className="farmacia-modal-confirm-body">
                             <p className="farmacia-modal-confirm-msg">
-                                Deseja realmente excluir o usuário <strong>{userToDelete?.name}</strong>?
+                                Deseja realmente remover o acesso de <strong>{userToDelete?.name}</strong>?
                             </p>
                             <p className="farmacia-modal-confirm-warning">
-                                Essa ação não poderá ser desfeita.
+                                Somente o acesso a este módulo será removido. A conta e o histórico serão preservados.
                             </p>
                         </div>
                         <div className="farmacia-modal-confirm-footer">
@@ -677,9 +697,9 @@ const ComprasUsuarios = () => {
                                 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
                             >
                                 {deletingId ? (
-                                    <><div style={{ width: '14px', height: '14px', border: '2px solid rgba(255,255,255,0.4)', borderTopColor: '#fff', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }} /> Excluindo...</>
+                                    <><div style={{ width: '14px', height: '14px', border: '2px solid rgba(255,255,255,0.4)', borderTopColor: '#fff', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }} /> Removendo...</>
                                 ) : (
-                                    <><Trash2 size={16} /> Excluir</>
+                                    <><Trash2 size={16} /> Remover acesso</>
                                 )}
                             </button>
                         </div>

@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase';
+import { manageUserRequest, resolveUserLink } from './manageUserRequest';
 
 export const getCurrentTenantId = async () => {
     const { data: { session } } = await supabase.auth.getSession();
@@ -58,40 +59,24 @@ export const fetchLaboratorioUsers = async (tenantId) => {
 };
 
 export const createLaboratorioUser = async (tenantId, userData) => {
-    let unitId = null;
-    let secretariatId = null;
-
-    if (userData.units && userData.units.length > 0) {
-        const { data: unitData } = await supabase
-            .from('units')
-            .select('id, secretariat_id')
-            .in('name', userData.units)
-            .limit(1)
-            .maybeSingle();
-
-        if (unitData) {
-            unitId = unitData.id;
-            secretariatId = unitData.secretariat_id;
-        }
-    }
-
-    if (!secretariatId) {
-        const { data: fallbackSec } = await supabase
-            .from('secretariats')
-            .select('id')
-            .eq('tenant_id', tenantId)
-            .limit(1)
-            .maybeSingle();
-        if (fallbackSec) {
-            secretariatId = fallbackSec.id;
-        }
-    }
+    // Laboratório: usar o escopo institucional autorizado, nunca a primeira secretaria do tenant.
+    const { data: session, error: sessionError } = await supabase.auth.getSession();
+    if (sessionError || !session?.session?.user?.id) throw new Error('Sua sessão expirou.');
+    const { data: moduleRow, error: moduleError } = await supabase.from('system_modules').select('id').eq('key', 'LABORATORIO').single();
+    if (moduleError || !moduleRow) throw new Error('Módulo Laboratório não encontrado.');
+    const { data: labScopes, error: scopeError } = await supabase.from('user_access_scopes').select('secretariat_id, unit_id').eq('tenant_id', tenantId).eq('module_id', moduleRow.id).eq('is_active', true);
+    if (scopeError) throw new Error('Falha ao localizar a secretaria do Laboratório.');
+    const secretariats = [...new Set((labScopes || []).map(s => s.secretariat_id).filter(Boolean))];
+    if (secretariats.length !== 1) throw new Error('Secretaria do Laboratório não identificada de forma única.');
+    const secretariatId = secretariats[0];
+    const unitId = null;
 
     // 1. Tentar localizar o usuário existente pelo e-mail (reaproveitar e apenas vincular)
-    const { data: existingUsers } = await supabase.rpc('get_farmacia_users_with_auth', {
+    const { data: existingUsers, error: existingError } = await supabase.rpc('get_farmacia_users_with_auth', {
         p_tenant_id: tenantId
     });
     
+    if (existingError) throw new Error('Falha ao verificar usuário existente.');
     const existingUser = existingUsers?.find(u => (u.email || '').toLowerCase() === (userData.email || '').toLowerCase());
     
     if (existingUser) {
@@ -104,59 +89,12 @@ export const createLaboratorioUser = async (tenantId, userData) => {
             is_active: userData.status === 'ATIVO',
             tenant_id: tenantId,
             module_key: 'LABORATORIO',
+            activate_module: userData.status === 'ATIVO',
             unit_id: unitId,
             secretariat_id: secretariatId
         };
 
-        const putResponse = await fetch(
-            `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/manage-user`,
-            {
-                method: 'PUT',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${import.meta.env.VITE_SUPABASE_ANON_KEY}`
-                },
-                body: JSON.stringify(payload)
-            }
-        );
-
-        const putResult = await putResponse.json();
-        if (!putResponse.ok) {
-            throw new Error(putResult.error || 'Erro ao vincular usuário existente');
-        }
-
-        // GARANTIR O VÍNCULO NO BANCO (MANUAL UPSERT)
-        const { data: modData } = await supabase.from('system_modules').select('id').eq('key', 'LABORATORIO').maybeSingle();
-        if (modData) {
-            const { data: checkScope } = await supabase
-                .from('user_access_scopes')
-                .select('id')
-                .eq('user_id', payload.user_id)
-                .eq('tenant_id', tenantId)
-                .eq('module_id', modData.id)
-                .maybeSingle();
-
-            if (checkScope) {
-                const { error: updErr } = await supabase.from('user_access_scopes').update({
-                    is_active: true,
-                    unit_id: unitId,
-                    secretariat_id: secretariatId
-                }).eq('id', checkScope.id);
-                if (updErr) throw new Error('Falha ao atualizar user_access_scopes: ' + updErr.message);
-            } else {
-                const { error: insErr } = await supabase.from('user_access_scopes').insert({
-                    user_id: payload.user_id,
-                    tenant_id: tenantId,
-                    module_id: modData.id,
-                    is_active: true,
-                    unit_id: unitId,
-                    secretariat_id: secretariatId
-                });
-                if (insErr) throw new Error('Falha ao inserir em user_access_scopes: ' + insErr.message);
-            }
-        } else {
-            throw new Error('Módulo LABORATORIO não encontrado na tabela system_modules.');
-        }
+        await manageUserRequest('PUT', payload);
 
         return { success: true, user_id: payload.user_id };
     }
@@ -173,8 +111,8 @@ export const createLaboratorioUser = async (tenantId, userData) => {
         secretariat_id: secretariatId
     };
 
-    const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
-    if (sessionError || !sessionData?.session?.access_token) {
+    const { data: sessionData, error: createSessionError } = await supabase.auth.getSession();
+    if (createSessionError || !sessionData?.session?.access_token) {
         throw new Error('Sua sessão expirou. Entre novamente para cadastrar o usuário.');
     }
 
@@ -209,140 +147,25 @@ export const createLaboratorioUser = async (tenantId, userData) => {
 };
 
 export const updateLaboratorioUser = async (userTenantId, userData) => {
-    const { data: tenantLink } = await supabase
-        .from('user_tenants')
-        .select('user_id, tenant_id')
-        .or(`id.eq."${userTenantId}",user_id.eq."${userTenantId}"`)
-        .limit(1)
-        .single();
-
-    if (!tenantLink) throw new Error('Usuário não encontrado no tenant');
-
-    let unitId = null;
-    let secretariatId = null;
-    if (userData.units && userData.units.length > 0) {
-        const { data: unitData } = await supabase
-            .from('units')
-            .select('id, secretariat_id')
-            .in('name', userData.units)
-            .limit(1)
-            .maybeSingle();
-
-        if (unitData) {
-            unitId = unitData.id;
-            secretariatId = unitData.secretariat_id;
-        }
-    }
-
-    if (!secretariatId) {
-        const { data: fallbackSec } = await supabase
-            .from('secretariats')
-            .select('id')
-            .eq('tenant_id', tenantLink.tenant_id)
-            .limit(1)
-            .maybeSingle();
-        if (fallbackSec) {
-            secretariatId = fallbackSec.id;
-        }
-    }
-
-    const payload = {
-        user_id: tenantLink.user_id,
-        email: userData.email,
-        name: userData.name,
-        role: userData.profile,
-        is_active: userData.status === 'ATIVO',
-        tenant_id: tenantLink.tenant_id,
-        module_key: 'LABORATORIO',
-        unit_id: unitId,
-        secretariat_id: secretariatId
-    };
-
-    const response = await fetch(
-        `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/manage-user`,
-        {
-            method: 'PUT',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${import.meta.env.VITE_SUPABASE_ANON_KEY}`
-            },
-            body: JSON.stringify(payload)
-        }
-    );
-
-    const result = await response.json();
-    if (!response.ok) {
-        throw new Error(result.error || 'Erro ao atualizar usuário');
-    }
-
-    // GARANTIR O VÍNCULO NO BANCO (MANUAL UPSERT)
-    const { data: modData } = await supabase.from('system_modules').select('id').eq('key', 'LABORATORIO').maybeSingle();
-    if (modData) {
-        const { data: checkScope } = await supabase
-            .from('user_access_scopes')
-            .select('id')
-            .eq('user_id', payload.user_id)
-            .eq('tenant_id', tenantLink.tenant_id)
-            .eq('module_id', modData.id)
-            .maybeSingle();
-            
-        if (checkScope) {
-            const { error: updErr } = await supabase.from('user_access_scopes').update({
-                is_active: true,
-                unit_id: unitId,
-                secretariat_id: secretariatId
-            }).eq('id', checkScope.id);
-            if (updErr) throw new Error('Falha ao atualizar user_access_scopes: ' + updErr.message);
-        } else {
-            const { error: insErr } = await supabase.from('user_access_scopes').insert({
-                user_id: payload.user_id,
-                tenant_id: tenantLink.tenant_id,
-                module_id: modData.id,
-                is_active: true,
-                unit_id: unitId,
-                secretariat_id: secretariatId
-            });
-            if (insErr) throw new Error('Falha ao inserir em user_access_scopes: ' + insErr.message);
-        }
-    } else {
-        throw new Error('Módulo LABORATORIO não encontrado na tabela system_modules.');
-    }
-
-    return { success: true };
+    const link = await resolveUserLink(userTenantId);
+    // A tela não edita secretaria/unidade; preservar o escopo atual.
+    return manageUserRequest('PUT', {
+        user_id: link.user_id, tenant_id: link.tenant_id, module_key: 'LABORATORIO',
+        email: userData.email, name: userData.name, role: userData.profile,
+        is_active: userData.status === undefined ? undefined : userData.status === 'ATIVO'
+    });
 };
 
 export const toggleLaboratorioUserStatus = async (userTenantId, isActive) => {
-    const { error } = await supabase
-        .from('user_tenants')
-        .update({ is_active: isActive })
-        .eq('id', userTenantId);
-
-    if (error) throw error;
+    const link = await resolveUserLink(userTenantId);
+    await manageUserRequest('PATCH', { action: 'set_user_status', user_id: link.user_id,
+        tenant_id: link.tenant_id, module_key: 'LABORATORIO', is_active: isActive });
     return true;
 };
 
 export const deleteLaboratorioUser = async (user) => {
-    const response = await fetch(
-        `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/manage-user`,
-        {
-            method: 'DELETE',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${import.meta.env.VITE_SUPABASE_ANON_KEY}`
-            },
-            body: JSON.stringify({
-                user_id: user.id,
-                email: user.email
-            })
-        }
-    );
-
-    const result = await response.json();
-
-    if (!response.ok) {
-        throw new Error(result.error || 'Erro ao excluir usuário');
-    }
-
+    const link = await resolveUserLink(user.user_id || user.auth_user_id || user.id || user.user_tenant_id);
+    await manageUserRequest('DELETE', { user_id: link.user_id, tenant_id: link.tenant_id, module_key: 'LABORATORIO' });
     return true;
 };
 
@@ -404,26 +227,11 @@ export const uploadLaboratorioSignature = async (tenantId, userId, file) => {
 };
 
 export const updateLaboratorioProfessionalData = async (tenantId, userId, crbm, signaturePath) => {
-    const updateData = { updated_at: new Date().toISOString() };
-    
-    if (crbm !== undefined) {
-        updateData.crbm = crbm;
-    }
-    
-    if (signaturePath !== undefined) {
-        updateData.signature_path = signaturePath;
-    }
-
-    const { error } = await supabase
-        .from('user_tenants')
-        .update(updateData)
-        .eq('tenant_id', tenantId)
-        .eq('user_id', userId);
-
-    if (error) {
-        throw new Error(`Erro ao atualizar dados profissionais: ${error.message}`);
-    }
-    
+    if (crbm === undefined && signaturePath === undefined) return true;
+    await manageUserRequest('PATCH', {
+        action: 'update_lab_professional_data', tenant_id: tenantId, user_id: userId,
+        crbm, signature_path: signaturePath
+    });
     return true;
 };
 
