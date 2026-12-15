@@ -70,6 +70,12 @@ const getExamCode = (exam) => {
     return String(raw).trim().toUpperCase();
 };
 
+// Especialidade exibida apenas na citologia assinada por Sibele (CRBM 1096).
+const isCitologiaSibele = (exam) =>
+    isCitologiaExam(getExamCode(exam)) &&
+    String(exam?.responsible_name ?? '').trim().replace(/\s+/g, ' ').toUpperCase() === 'SIBELE RIBEIRO DE OLIVEIRA' &&
+    String(exam?.responsible_crbm ?? '').trim() === '1096';
+
 const GraficoHemo = ({ value, min, max, parameterCode, containerMaxWidth = '80px', containerHeight = '12px', markerSize = 6, markHeight = 4, lineWidth = '1px', markWidth = '1px', containerMargin = '0 auto' }) => {
     if (!Number.isFinite(value) || !Number.isFinite(min) || !Number.isFinite(max) || min >= max) {
         return <div style={{ width: '100%', minWidth: '60px' }}></div>;
@@ -1063,8 +1069,9 @@ const LaudoCitologia = ({
                         <>
                             {signatureSignedUrl && <img src={signatureSignedUrl} alt="Assinatura" className="lab-report-signature-image" />}
                             <div className="hemo-signature-name" style={{ marginTop: signatureSignedUrl ? '2px' : '20px' }}>
-                                {selectedExam.responsible_name.toUpperCase()}
-                                {selectedExam.responsible_crbm && <><br /><span style={{ fontWeight: 400, fontSize: '0.78em' }}>Biomédico(a) — CRBM {selectedExam.responsible_crbm}</span></>}
+                                {isCitologiaSibele(selectedExam) ? 'Sibele Ribeiro de Oliveira' : selectedExam.responsible_name.toUpperCase()}
+                                {selectedExam.responsible_crbm && <><br /><span style={{ fontWeight: 400, fontSize: '0.78em' }}>{isCitologiaSibele(selectedExam) ? 'Biomédica - CRBM' : 'Biomédico(a) — CRBM'} {selectedExam.responsible_crbm}</span></>}
+                                {isCitologiaSibele(selectedExam) && <><br /><span style={{ fontWeight: 400, fontSize: '0.78em' }}>Especialista em Citopatologia do Trato Genital Feminino</span></>}
                             </div>
                             {selectedExam.checked_at && (
                                 <div className="hemo-signature-date">
@@ -2201,8 +2208,9 @@ const LaudoA4Page = ({ pageExamData, pageNumber, patientCode, selectedProtocol, 
                         <>
                             {signatureSignedUrl && <img src={signatureSignedUrl} alt="Assinatura" className="lab-report-signature-image" />}
                             <div className="hemo-signature-name" style={{ marginTop: signatureSignedUrl ? '2px' : '20px' }}>
-                                {firstExam.responsible_name.toUpperCase()}
-                                {firstExam.responsible_crbm && <><br /><span style={{ fontWeight: 400, fontSize: '0.78em' }}>Biomédico(a) — CRBM {firstExam.responsible_crbm}</span></>}
+                                {isCitologiaSibele(firstExam) ? 'Sibele Ribeiro de Oliveira' : firstExam.responsible_name.toUpperCase()}
+                                {firstExam.responsible_crbm && <><br /><span style={{ fontWeight: 400, fontSize: '0.78em' }}>{isCitologiaSibele(firstExam) ? 'Biomédica - CRBM' : 'Biomédico(a) — CRBM'} {firstExam.responsible_crbm}</span></>}
+                                {isCitologiaSibele(firstExam) && <><br /><span style={{ fontWeight: 400, fontSize: '0.78em' }}>Especialista em Citopatologia do Trato Genital Feminino</span></>}
                             </div>
                             {firstExam.checked_at && (
                                 <div className="hemo-signature-date">
@@ -4221,7 +4229,15 @@ const LaboratorioLaudos = () => {
             setGeneratingPdf(true);
             const protocolo = formatProtocolDisplay(selectedExam.protocolo, '') || selectedExam.attendance_id || selectedExam.id || 'sem_protocolo';
             const exame = selectedExam.exameCodigo || 'exame';
-            const filename = `laudo_${protocolo}_${exame}.pdf`;
+            const paciente = String(selectedExam.pacienteNome ?? '')
+                .normalize('NFD')
+                .replace(/[\u0300-\u036f]/g, '')
+                .toUpperCase()
+                .replace(/[^A-Z0-9]+/g, '_')
+                .replace(/^_+|_+$/g, '')
+                .slice(0, 120)
+                .replace(/_+$/g, '') || 'PACIENTE';
+            const filename = `laudo_${protocolo}_${exame}_${paciente}.pdf`;
 
             await generateIndividualLaudoPdf({
                 sourceElement: laudoRef.current,
