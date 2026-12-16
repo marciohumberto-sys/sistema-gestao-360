@@ -38,11 +38,44 @@ const getTodayFormat = () => {
     return `${yyyy}-${mm}-${dd}`;
 };
 
+// Agrupa exclusivamente os atendimentos retornados pelos filtros da aba Período.
+const groupPeriodoPatients = (attendances) => {
+    const patients = new Map();
+    let unlinkedAttendances = 0;
+    for (const att of attendances) {
+        if (!att.patient_id) {
+            unlinkedAttendances += 1;
+            continue;
+        }
+        if (!patients.has(att.patient_id)) {
+            patients.set(att.patient_id, {
+                patientId: att.patient_id,
+                codigo: att.pacienteCodigo,
+                nome: att.pacienteNome,
+                nascimento: att.pacienteNascimento,
+                atendimentos: 0,
+                exames: 0
+            });
+        }
+        const patient = patients.get(att.patient_id);
+        patient.atendimentos += 1;
+        // Mesma regra do relatório de atendimentos: examesList por atendimento.
+        patient.exames += (att.examesList || []).length;
+    }
+    const rows = [...patients.values()].sort((a, b) =>
+        String(a.nome || '').localeCompare(String(b.nome || ''), 'pt-BR') ||
+        String(a.codigo || '').localeCompare(String(b.codigo || ''), 'pt-BR') ||
+        String(a.patientId).localeCompare(String(b.patientId))
+    );
+    return { rows, unlinkedAttendances };
+};
+
 const LaboratorioRelatorios = () => {
     const { tenantLink, loading: authLoading } = useAuth();
     const activeTenantId = tenantLink?.tenant_id || null;
 
     const [activeTab, setActiveTab] = useState('periodo'); // 'periodo', 'exames', 'origem', 'medico'
+    const [periodView, setPeriodView] = useState('atendimentos');
 
     const [formFilters, setFormFilters] = useState({
         dataInicial: getTodayFormat(),
@@ -98,6 +131,10 @@ const LaboratorioRelatorios = () => {
     const attendancesToRender = activeTab === 'exames' ? examesReport.rows : periodoReport.rows;
     const distinctPatientsCount = examesReport.distinctPatientsCount;
     const totalExames = periodoReport.totalExames;
+    const patientPeriodReport = useMemo(() => groupPeriodoPatients(periodoReport.rows), [periodoReport.rows]);
+    const isPatientPeriodView = activeTab === 'periodo' && periodView === 'pacientes';
+    const periodSummary = `${patientPeriodReport.rows.length} pacientes distintos | ${periodoReport.totalRegistros} atendimentos | ${totalExames} exames vinculados${patientPeriodReport.unlinkedAttendances ? ` | ${patientPeriodReport.unlinkedAttendances} atendimento(s) sem ID de paciente` : ''}`;
+    const periodPatientHeaders = ['CÓD. PACIENTE', 'PACIENTE', 'DT. NASC.', 'ATENDIMENTOS', 'EXAMES'];
 
     const originReportData = activeTab === 'origem' ? origemReport.rows : [];
     const totalExamesOrigem = activeTab === 'origem' ? origemReport.totalExamesOrigem : 0;
@@ -217,7 +254,7 @@ const LaboratorioRelatorios = () => {
     const hasPrintableOrExportableData = !loading && !currentError && (
         activeTab === 'origem'
             ? originReportData.length > 0
-            : (activeTab === 'medico' ? medicoReportData.length > 0 : attendancesToRender.length > 0)
+            : (activeTab === 'medico' ? medicoReportData.length > 0 : (isPatientPeriodView ? patientPeriodReport.rows.length > 0 : attendancesToRender.length > 0))
     );
 
     const handleExportExcel = async () => {
@@ -244,6 +281,14 @@ const LaboratorioRelatorios = () => {
                 { key: 'codigo', width: 15 },
                 { key: 'exame', width: 40 },
                 { key: 'quantidade', width: 15 }
+            ];
+        } else if (isPatientPeriodView) {
+            worksheet.columns = [
+                { key: 'codigo', width: 20 },
+                { key: 'paciente', width: 55 },
+                { key: 'nascimento', width: 18 },
+                { key: 'atendimentos', width: 20 },
+                { key: 'exames', width: 16 }
             ];
         } else {
             worksheet.columns = [
@@ -275,7 +320,7 @@ const LaboratorioRelatorios = () => {
 
         worksheet.mergeCells(`A3:${lastCol}3`);
         const title3 = worksheet.getCell('A3');
-        title3.value = activeTab === 'origem' ? 'RELATÓRIO TOTAL DE EXAMES POR ORIGEM' : (activeTab === 'medico' ? 'EXAMES SOLICITADOS POR MÉDICO' : 'RELATÓRIO DE ATENDIMENTOS');
+        title3.value = activeTab === 'origem' ? 'RELATÓRIO TOTAL DE EXAMES POR ORIGEM' : (activeTab === 'medico' ? 'EXAMES SOLICITADOS POR MÉDICO' : (isPatientPeriodView ? 'RELATÓRIO DE PACIENTES' : 'RELATÓRIO DE ATENDIMENTOS'));
         title3.font = { name: 'Arial', size: 12, bold: true, color: { argb: 'FF666666' } };
         title3.alignment = { horizontal: 'center', vertical: 'top' };
 
@@ -331,7 +376,7 @@ const LaboratorioRelatorios = () => {
             ? `${totalExamesOrigem} exames encontrados | ${originReportData.length} tipos de exame | ${distinctPatientsOrigem} pacientes distintos` 
             : (activeTab === 'medico' 
                 ? `${totalExamesMedico} exames vinculados | ${distinctMedicosCount} médicos distintos`
-                : `${attendancesToRender.length} registros | ${activeTab === 'exames' ? distinctPatientsCount + ' pacientes' : totalExames + ' exames vinculados'}`);
+                : (activeTab === 'periodo' ? periodSummary : `${attendancesToRender.length} registros | ${distinctPatientsCount} pacientes`));
         summaryCell.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FF1D4ED8' } };
         
         worksheet.addRow([]); // Espaço
@@ -342,6 +387,8 @@ const LaboratorioRelatorios = () => {
             headers = ['CÓDIGO', 'EXAME', 'DESCRIÇÃO', 'PACIENTES', 'QUANTIDADE'];
         } else if (activeTab === 'medico') {
             headers = ['MÉDICO', 'CRM', 'CÓDIGO', 'EXAME', 'QUANTIDADE'];
+        } else if (isPatientPeriodView) {
+            headers = periodPatientHeaders;
         } else {
             headers = ['DATA', 'CÓD. PACIENTE', 'PACIENTE', 'ORIGEM', activeTab === 'exames' ? 'EXAME' : 'EXAMES'];
         }
@@ -350,7 +397,7 @@ const LaboratorioRelatorios = () => {
         headerRow.eachCell((cell) => {
             cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
             cell.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FF1E293B' } };
-            cell.alignment = { vertical: 'middle', horizontal: (activeTab === 'origem' && (cell.col === 4 || cell.col === 5)) || (activeTab === 'medico' && cell.col === 5) ? 'right' : 'left' };
+            cell.alignment = { vertical: 'middle', horizontal: ((activeTab === 'origem' || isPatientPeriodView) && (cell.col === 4 || cell.col === 5)) || (activeTab === 'medico' && cell.col === 5) ? 'right' : 'left' };
             cell.border = {
                 top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
                 bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
@@ -408,6 +455,23 @@ const LaboratorioRelatorios = () => {
                     }
                 });
             });
+        } else if (isPatientPeriodView) {
+            patientPeriodReport.rows.forEach((patient, idx) => {
+                const row = worksheet.addRow([
+                    patient.codigo == null ? '-' : String(patient.codigo),
+                    patient.nome || '-',
+                    formatDataToBR(patient.nascimento),
+                    patient.atendimentos,
+                    patient.exames
+                ]);
+                row.eachCell((cell, colNumber) => {
+                    cell.font = { name: 'Arial', size: 10, color: { argb: 'FF334155' } };
+                    cell.alignment = { vertical: 'middle', horizontal: colNumber >= 4 ? 'right' : 'left' };
+                    cell.border = { bottom: { style: 'hair', color: { argb: 'FFE2E8F0' } } };
+                    if (colNumber === 1) cell.numFmt = '@';
+                    if (idx % 2 === 1) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+                });
+            });
         } else {
             attendancesToRender.forEach((att, idx) => {
                 const examesStr = activeTab === 'exames' ? att.exameUnico : (att.examesList || []).map(e => e.code).join(', ');
@@ -436,7 +500,7 @@ const LaboratorioRelatorios = () => {
         const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
         const link = document.createElement('a');
         link.href = window.URL.createObjectURL(blob);
-        link.download = `relatorio_${activeTab}_${getTodayFormat()}.xlsx`;
+        link.download = `relatorio_${activeTab === 'periodo' ? `periodo_${periodView}` : activeTab}_${getTodayFormat()}.xlsx`;
         link.click();
     };
 
@@ -458,13 +522,13 @@ const LaboratorioRelatorios = () => {
         normalizeString(e.name).includes(normalizeString(examSearch))
     );
 
-    const tableColSpan = activeTab === 'origem' || activeTab === 'medico'
+    const tableColSpan = activeTab === 'origem' || activeTab === 'medico' || isPatientPeriodView
         ? 5
         : (activeTab === 'exames' ? 7 : 6);
 
     const isCurrentTabEmpty = activeTab === 'origem'
         ? originReportData.length === 0
-        : (activeTab === 'medico' ? medicoReportData.length === 0 : attendancesToRender.length === 0);
+        : (activeTab === 'medico' ? medicoReportData.length === 0 : (isPatientPeriodView ? patientPeriodReport.rows.length === 0 : attendancesToRender.length === 0));
 
     return (
         <div className="lab-rel-container">
@@ -485,7 +549,7 @@ const LaboratorioRelatorios = () => {
                         <h4 style={{ textAlign: 'center', margin: 0 }}>
                             {activeTab === 'origem'
                                 ? 'RELATÓRIO TOTAL DE EXAMES POR ORIGEM'
-                                : (activeTab === 'medico' ? 'EXAMES SOLICITADOS POR MÉDICO' : 'RELATÓRIO DE ATENDIMENTOS')}
+                                : (activeTab === 'medico' ? 'EXAMES SOLICITADOS POR MÉDICO' : (isPatientPeriodView ? 'RELATÓRIO DE PACIENTES' : 'RELATÓRIO DE ATENDIMENTOS'))}
                         </h4>
                     </div>
                     <div></div> {/* Espaço vazio para manter os títulos perfeitamente centralizados na página */}
@@ -516,8 +580,10 @@ const LaboratorioRelatorios = () => {
                         <><strong>{totalExamesOrigem}</strong> exames encontrados | <strong>{originReportData.length}</strong> tipos de exame | <strong>{distinctPatientsOrigem}</strong> pacientes distintos</>
                     ) : activeTab === 'medico' ? (
                         <><strong>{totalExamesMedico}</strong> exames vinculados | <strong>{distinctMedicosCount}</strong> médicos distintos</>
+                    ) : activeTab === 'periodo' ? (
+                        <>{periodSummary}</>
                     ) : (
-                        <><strong>{attendancesToRender.length}</strong> registros encontrados | <strong>{activeTab === 'exames' ? distinctPatientsCount + ' pacientes distintos' : totalExames + ' exames vinculados'}</strong></>
+                        <><strong>{attendancesToRender.length}</strong> registros encontrados | <strong>{distinctPatientsCount} pacientes distintos</strong></>
                     )}
                 </div>
 
@@ -538,6 +604,12 @@ const LaboratorioRelatorios = () => {
                                 <th>CÓDIGO</th>
                                 <th>EXAME</th>
                                 <th style={{ textAlign: 'right' }}>QUANTIDADE</th>
+                            </tr>
+                        ) : isPatientPeriodView ? (
+                            <tr>
+                                {periodPatientHeaders.map((header, index) => (
+                                    <th key={header} style={{ textAlign: index >= 3 ? 'right' : 'left' }}>{header}</th>
+                                ))}
                             </tr>
                         ) : (
                             <tr>
@@ -579,6 +651,16 @@ const LaboratorioRelatorios = () => {
                                     </tr>
                                 ))}
                             </>
+                        ) : isPatientPeriodView ? (
+                            patientPeriodReport.rows.map(patient => (
+                                <tr key={patient.patientId}>
+                                    <td>{patient.codigo || '-'}</td>
+                                    <td>{patient.nome || '-'}</td>
+                                    <td>{formatDataToBR(patient.nascimento)}</td>
+                                    <td style={{ textAlign: 'right' }}>{patient.atendimentos}</td>
+                                    <td style={{ textAlign: 'right' }}>{patient.exames}</td>
+                                </tr>
+                            ))
                         ) : (
                             attendancesToRender.map((att) => {
                                 const dataFormatada = formatDataToBR(att.attendance_date);
@@ -627,7 +709,7 @@ const LaboratorioRelatorios = () => {
                         onClick={() => setActiveTab('periodo')}
                         style={{ padding: '0.75rem 1.5rem', border: 'none', background: 'none', borderBottom: activeTab === 'periodo' ? '2px solid #2563eb' : '2px solid transparent', color: activeTab === 'periodo' ? '#2563eb' : '#64748b', fontWeight: activeTab === 'periodo' ? '600' : '500', cursor: 'pointer', fontSize: '0.95rem' }}
                     >
-                        Pacientes por Período
+                        Relatórios por Período
                     </button>
                     <button 
                         type="button"
@@ -870,8 +952,25 @@ const LaboratorioRelatorios = () => {
 
             {/* Resumo Real (exibido apenas quando a consulta concluiu sem erro) */}
             {hasSearched && !loading && !currentError && (
-                <div style={{ display: 'flex', gap: '1rem', marginBottom: '1.5rem' }}>
-                    {activeTab === 'origem' ? (
+                <div style={{ display: 'flex', gap: '1rem', marginBottom: '1.5rem', ...(activeTab === 'periodo' ? { flexWrap: 'wrap' } : {}) }}>
+                    {activeTab === 'periodo' ? (
+                        <>
+                            <div style={{ background: '#eff6ff', color: '#1d4ed8', padding: '0.4rem 1rem', borderRadius: '999px', fontSize: '0.85rem', fontWeight: '600' }}>
+                                {patientPeriodReport.rows.length.toLocaleString('pt-BR')} pacientes distintos
+                            </div>
+                            <div style={{ background: '#f8fafc', color: '#475569', border: '1px solid #e2e8f0', padding: '0.4rem 1rem', borderRadius: '999px', fontSize: '0.85rem', fontWeight: '600' }}>
+                                {periodoReport.totalRegistros.toLocaleString('pt-BR')} atendimentos
+                            </div>
+                            <div style={{ background: '#f8fafc', color: '#475569', border: '1px solid #e2e8f0', padding: '0.4rem 1rem', borderRadius: '999px', fontSize: '0.85rem', fontWeight: '600' }}>
+                                {totalExames.toLocaleString('pt-BR')} exames vinculados
+                            </div>
+                            {patientPeriodReport.unlinkedAttendances > 0 && (
+                                <div style={{ color: '#92400e', padding: '0.4rem 1rem', fontSize: '0.85rem' }}>
+                                    {patientPeriodReport.unlinkedAttendances} atendimento(s) sem ID de paciente, não agrupados.
+                                </div>
+                            )}
+                        </>
+                    ) : activeTab === 'origem' ? (
                         <>
                             <div style={{ background: '#eff6ff', color: '#1d4ed8', padding: '0.4rem 1rem', borderRadius: '999px', fontSize: '0.85rem', fontWeight: '600' }}>
                                 {totalExamesOrigem.toLocaleString('pt-BR')} exame{totalExamesOrigem !== 1 ? 's' : ''} encontrado{totalExamesOrigem !== 1 ? 's' : ''}
@@ -905,23 +1004,34 @@ const LaboratorioRelatorios = () => {
                 </div>
             )}
 
+            {activeTab === 'periodo' && (
+                <div className="lab-rel-types" role="group" aria-label="Visualização do relatório por período" style={{ marginBottom: '1rem' }}>
+                    <button type="button" className={`lab-rel-type-btn ${periodView === 'atendimentos' ? 'active' : ''}`} aria-pressed={periodView === 'atendimentos'} onClick={() => setPeriodView('atendimentos')}>
+                        Por atendimento
+                    </button>
+                    <button type="button" className={`lab-rel-type-btn ${periodView === 'pacientes' ? 'active' : ''}`} aria-pressed={periodView === 'pacientes'} onClick={() => setPeriodView('pacientes')}>
+                        Por paciente
+                    </button>
+                </div>
+            )}
+
             {/* Layout Principal do Relatório Atual */}
             <div className="lab-rel-layout">
                 <div className="lab-rel-main-panel" style={{ gridColumn: '1 / -1' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
                         <div>
                             <h2 className="lab-rel-panel-title">
-                                {activeTab === 'origem' ? 'Total de Exames por Origem' : (activeTab === 'medico' ? 'Exames Solicitados por Médico' : 'Relatório de Atendimentos')}
+                                {activeTab === 'origem' ? 'Total de Exames por Origem' : (activeTab === 'medico' ? 'Exames Solicitados por Médico' : (isPatientPeriodView ? 'Relatório de Pacientes' : 'Relatório de Atendimentos'))}
                             </h2>
                             <p className="lab-rel-panel-subtitle">
                                 {activeTab === 'origem' 
                                     ? 'Quantidade de exames realizados por tipo de procedimento.' 
-                                    : (activeTab === 'medico' ? 'Exames filtrados por médico solicitante e CRM.' : 'Pacientes atendidos e exames vinculados aos filtros selecionados.')}
+                                    : (activeTab === 'medico' ? 'Exames filtrados por médico solicitante e CRM.' : (isPatientPeriodView ? 'Um registro por paciente, com os totais de atendimentos e exames nos filtros selecionados.' : 'Pacientes atendidos e exames vinculados aos filtros selecionados.'))}
                             </p>
                         </div>
                         {hasSearched && !loading && !currentError && activeTab !== 'origem' && (
                             <span style={{ fontSize: '0.9rem', color: '#64748b', fontWeight: '600' }}>
-                                {activeTab === 'medico' ? medicoReportData.length : attendancesToRender.length} registros
+                                {activeTab === 'medico' ? medicoReportData.length : (isPatientPeriodView ? patientPeriodReport.rows.length : attendancesToRender.length)} {isPatientPeriodView ? 'pacientes' : activeTab === 'periodo' ? 'atendimentos' : 'registros'}
                             </span>
                         )}
                     </div>
@@ -945,6 +1055,12 @@ const LaboratorioRelatorios = () => {
                                             <th style={{ borderBottom: '2px solid #e2e8f0', background: '#f8fafc' }}>CÓDIGO</th>
                                             <th style={{ borderBottom: '2px solid #e2e8f0', background: '#f8fafc', width: '100%' }}>EXAME</th>
                                             <th style={{ borderBottom: '2px solid #e2e8f0', background: '#f8fafc', textAlign: 'right' }}>QUANTIDADE</th>
+                                        </>
+                                    ) : isPatientPeriodView ? (
+                                        <>
+                                            {periodPatientHeaders.map((header, index) => (
+                                                <th key={header} style={{ borderBottom: '2px solid #e2e8f0', background: '#f8fafc', textAlign: index >= 3 ? 'right' : 'left', ...(index === 1 ? { width: '40%' } : {}) }}>{header}</th>
+                                            ))}
                                         </>
                                     ) : (
                                         <>
@@ -1017,6 +1133,16 @@ const LaboratorioRelatorios = () => {
                                                     </tr>
                                                 ))}
                                             </>
+                                        ) : isPatientPeriodView ? (
+                                            patientPeriodReport.rows.map((patient, index) => (
+                                                <tr key={patient.patientId} className={index % 2 === 0 ? 'lab-row-even' : 'lab-row-odd'}>
+                                                    <td style={{ fontWeight: '600', color: '#2563eb' }}>{patient.codigo || '-'}</td>
+                                                    <td style={{ fontWeight: '700', color: '#1e293b' }}>{patient.nome || '-'}</td>
+                                                    <td style={{ whiteSpace: 'nowrap' }}>{formatDataToBR(patient.nascimento)}</td>
+                                                    <td style={{ textAlign: 'right', fontWeight: '500' }}>{patient.atendimentos}</td>
+                                                    <td style={{ textAlign: 'right', fontWeight: '500' }}>{patient.exames}</td>
+                                                </tr>
+                                            ))
                                         ) : (
                                             attendancesToRender.map((att, index) => {
                                                 const isEven = index % 2 === 0;
@@ -1065,7 +1191,7 @@ const LaboratorioRelatorios = () => {
                                                     <span style={{ fontSize: '1rem', fontWeight: '500' }}>
                                                         {activeTab === 'origem' 
                                                             ? 'Preencha os filtros e clique em Buscar para exibir os exames.'
-                                                            : 'Preencha os filtros e clique em Buscar para exibir os atendimentos.'}
+                                                            : (isPatientPeriodView ? 'Preencha os filtros e clique em Buscar para exibir os pacientes.' : 'Preencha os filtros e clique em Buscar para exibir os atendimentos.')}
                                                     </span>
                                                 </div>
                                             </td>
