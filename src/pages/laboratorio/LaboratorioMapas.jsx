@@ -773,6 +773,10 @@ export const buildMapaPrintHtml = ({
     }
 
     const useProtocolLayout = isProtocolBatch(lote, snapshot);
+    const isArchive = lote?.isArchive === true && snapshot.metadata?.archive_only === true;
+    const archiveGeneratedAt = isArchive
+        ? new Date(snapshot.metadata.generated_at).toLocaleString('pt-BR')
+        : '';
 
     const cssStyles = `
         @page { size: A4 portrait; margin: 10mm 12mm 12mm 12mm; }
@@ -1244,7 +1248,7 @@ export const buildMapaPrintHtml = ({
         <html lang="pt-BR">
         <head>
             <meta charset="UTF-8">
-            <title>Mapa Coletivo - ${escapeHtml(sectorName)}</title>
+            <title>${isArchive ? 'Mapa para Arquivo' : 'Mapa Coletivo'} - ${escapeHtml(sectorName)}</title>
             <style>${cssStyles}</style>
         </head>
         <body>
@@ -1261,14 +1265,16 @@ export const buildMapaPrintHtml = ({
                     </div>
                 </div>
                 <div class="mapa-print-title-area">
-                    <h1>MAPA DE TRABALHO COLETIVO</h1>
+                    <h1>${isArchive ? 'MAPA DE TRABALHO — ARQUIVO' : 'MAPA DE TRABALHO COLETIVO'}</h1>
+                    ${isArchive ? `<div style="font-size:10px;font-weight:bold;margin-top:5px;color:#334155">EMISSÃO RETROATIVA — EXAMES JÁ LIBERADOS</div>
+                    <div style="font-size:9px;margin-top:4px;color:#475569">Reconstituído em ${escapeHtml(archiveGeneratedAt)} a partir do cadastro atual. Campos de trabalho em branco; não substitui o laudo.</div>` : ''}
                     <div class="mapa-print-reference">SETOR: ${escapeHtml(sectorName).toUpperCase()} | DATA REF: ${formatDate(snapshot.metadata?.reference_date)}</div>
                 </div>
             </header>
             ${bodyHtml}
             <div class="lab-paper-footer">
-                <p>Impresso por: ${escapeHtml(displayName)} em ${escapeHtml(dataHoraImpressao)}</p>
-                <p>Gestão 360 - Lote: ${escapeHtml(snapshot.metadata?.batch_id)}</p>
+                <p>${isArchive ? 'Emitido para arquivo por' : 'Impresso por'}: ${escapeHtml(displayName)} em ${escapeHtml(dataHoraImpressao)}</p>
+                <p>${isArchive ? 'Gestão 360 - Sem lote operacional' : `Gestão 360 - Lote: ${escapeHtml(snapshot.metadata?.batch_id)}`}</p>
             </div>
           </div>
         </body>
@@ -1300,6 +1306,22 @@ const LaboratorioMapas = () => {
     });
 
     const [listFilterState, setListFilterState] = useState('TODOS');
+    // A prévia de arquivo fica somente na sessão, fora da fila e dos lotes operacionais.
+    const [archiveMode, setArchiveMode] = useState(false);
+    const [archivePreview, setArchivePreview] = useState(null);
+    const archiveRequestRef = useRef(0);
+
+    useEffect(() => {
+        archiveRequestRef.current += 1;
+        setArchiveMode(false);
+        setArchivePreview(null);
+    }, [currentTenantId]);
+
+    // Alterar os filtros invalida a prévia retroativa, inclusive requisições em andamento.
+    useEffect(() => {
+        archiveRequestRef.current += 1;
+        setArchivePreview(null);
+    }, [filters.data, filters.setor, filters.protocoloInicial, filters.protocoloFinal]);
 
     const [sectorSearchText, setSectorSearchText] = useState('');
     const [showSectorOptions, setShowSectorOptions] = useState(false);
@@ -1469,6 +1491,8 @@ const LaboratorioMapas = () => {
     };
 
     const handleSelectLote = async (id) => {
+        archiveRequestRef.current += 1;
+        setArchivePreview(null);
         setSelectedLoteId(id);
         if (!id || !currentTenantId) return;
         
@@ -1491,7 +1515,7 @@ const LaboratorioMapas = () => {
     };
 
     const handleGerarLote = async () => {
-        if (!currentTenantId) return;
+        if (!currentTenantId || loadingGen || !canWriteLaboratorio(tenantLink?.role)) return;
 
         if (!filters.data) return showToast('Informe a data.', 'warning');
         if (!filters.setor) return showToast('Selecione um setor.', 'warning');
@@ -1506,8 +1530,52 @@ const LaboratorioMapas = () => {
             return showToast(rangeValidation.error, 'warning');
         }
 
+        if (archiveMode && !rangeValidation.hasRange) {
+            return showToast('Informe os protocolos inicial e final para o mapa de arquivo.', 'warning');
+        }
+
+        setArchivePreview(null);
         setLoadingGen(true);
         try {
+            if (archiveMode) {
+                const requestToken = ++archiveRequestRef.current;
+                setSelectedLoteId(null);
+                setPendingAutoPrintBatchId(null);
+
+                const archiveResponse = await laboratorioMapasService.gerarMapaParaArquivo({
+                    tenantId: currentTenantId,
+                    referenceDate: filters.data,
+                    sectorId: filters.setor,
+                    startProtocol: rangeValidation.startProtocol,
+                    endProtocol: rangeValidation.endProtocol
+                });
+                if (requestToken !== archiveRequestRef.current) return;
+                if (archiveResponse?.state === 'NO_RESULTS') {
+                    return showToast('Nenhum exame liberado encontrado para a data, o setor e a faixa de protocolos informados.', 'warning');
+                }
+                const snapshot = archiveResponse?.snapshot;
+                if (archiveResponse?.state !== 'ARCHIVE_READY'
+                    || snapshot?.metadata?.archive_only !== true
+                    || snapshot?.metadata?.tenant_id !== currentTenantId) {
+                    throw new Error('Resposta inválida do mapa de arquivo.');
+                }
+                const archive = {
+                    isArchive: true,
+                    tenant_id: currentTenantId,
+                    status: 'ARCHIVE',
+                    snapshot_version: '2.0',
+                    document_snapshot: snapshot
+                };
+                const inspection = inspectRenderableMapSnapshot(archive, snapshot);
+                if (!inspection.hasRenderableExams) {
+                    return showToast('Nenhum exame de mapa manual disponível para arquivo neste setor.', 'warning');
+                }
+                setArchivePreview(archive);
+                setLoadingPreview(false);
+                showToast('Mapa para arquivo gerado. Confira a prévia e clique em Imprimir arquivo.', 'success');
+                return;
+            }
+
             const response = await laboratorioMapasService.gerarLotePorProtocolo({
                 tenantId: currentTenantId,
                 referenceDate: filters.data,
@@ -1683,7 +1751,9 @@ const LaboratorioMapas = () => {
 
         } catch (error) {
             console.error('[Mapas] Erro ao gerar lote:', error);
-            const msg = error?.message || error?.details || 'Não foi possível gerar o lote coletivo.';
+            const msg = error?.message || error?.details || (archiveMode
+                ? 'Não foi possível gerar o mapa para arquivo.'
+                : 'Não foi possível gerar o lote coletivo.');
             showToast(msg, 'error');
         } finally {
             setLoadingGen(false);
@@ -1698,6 +1768,12 @@ const LaboratorioMapas = () => {
 
         const isReimpressao = lote.status === 'PRINTED';
         const snapshot = typeof lote.document_snapshot === 'string' ? JSON.parse(lote.document_snapshot) : lote.document_snapshot;
+        const isArchive = lote.isArchive === true && snapshot?.metadata?.archive_only === true;
+        if (lote.isArchive && (!isArchive || lote.tenant_id !== currentTenantId
+            || snapshot?.metadata?.tenant_id !== currentTenantId
+            || !canWriteLaboratorio(tenantLink?.role))) {
+            return showToast('Mapa de arquivo inválido ou sem permissão.', 'warning');
+        }
         
         if (!snapshot || !snapshot.patients) {
             return showToast('Snapshot do documento corrompido ou ausente.', 'error');
@@ -1714,14 +1790,16 @@ const LaboratorioMapas = () => {
             return showToast(emptyMsg.toastMessage, 'warning');
         }
 
-        const dataHoraImpressao = `${formatDate(todayDate)} ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
+        const dataHoraImpressao = isArchive
+            ? new Date().toLocaleString('pt-BR')
+            : `${formatDate(todayDate)} ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
         const htmlContent = buildMapaPrintHtml({
             lote,
             snapshot,
             displayName,
             dataHoraImpressao,
             originUrl: window.location.origin,
-            customNamesMap: customNamesMap || patientNamesById,
+            customNamesMap: isArchive ? null : (customNamesMap || patientNamesById),
             notesByAttendanceId: attendanceNotesById
         });
 
@@ -1747,6 +1825,7 @@ const LaboratorioMapas = () => {
 
         printWindow.onafterprint = () => {
             printWindow.close();
+            if (isArchive) return; // Arquivo: nunca marca lote, altera fila ou grava status.
             if (lote.isVirtual) {
                 if (lote.participatingPendingIds && lote.participatingPendingIds.length > 0) {
                     setConfirmModal({
@@ -1891,7 +1970,10 @@ const LaboratorioMapas = () => {
 
     // Filtro local na lista
     const filteredLotes = lotes.filter(l => listFilterState === 'TODOS' || l.status === listFilterState);
-    const selectedLote = lotes.find(l => l.id === selectedLoteId);
+    const selectedLote = archiveMode && archivePreview?.tenant_id === currentTenantId
+        && canWriteLaboratorio(tenantLink?.role)
+        ? archivePreview
+        : lotes.find(l => l.id === selectedLoteId);
     let previewSnap = null;
     if (selectedLote && selectedLote.document_snapshot) {
         previewSnap = typeof selectedLote.document_snapshot === 'string' ? JSON.parse(selectedLote.document_snapshot) : selectedLote.document_snapshot;
@@ -2147,11 +2229,38 @@ const LaboratorioMapas = () => {
                         {canWriteLaboratorio(tenantLink?.role) && (
                             <button className="lab-btn lab-btn-primary" onClick={handleGerarLote} disabled={loadingGen} ref={gerarBtnRef}>
                                 {loadingGen ? <Loader2 size={16} className="animate-spin" /> : <MapIcon size={16} />} 
-                                Gerar mapa
+                                {archiveMode ? 'Gerar arquivo' : 'Gerar mapa'}
                             </button>
                         )}
                     </div>
                 </div>
+                {canWriteLaboratorio(tenantLink?.role) && (
+                    <div style={{ marginTop: '12px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px 12px' }}>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '0.875rem', fontWeight: 600, color: '#334155' }}>
+                            <input
+                                type="checkbox"
+                                checked={archiveMode}
+                                disabled={loadingGen}
+                                onChange={(e) => {
+                                    archiveRequestRef.current += 1;
+                                    setArchiveMode(e.target.checked);
+                                    setArchivePreview(null);
+                                    if (e.target.checked) {
+                                        setSelectedLoteId(null);
+                                        setPendingAutoPrintBatchId(null);
+                                    }
+                                }}
+                                style={{ width: '16px', height: '16px', margin: 0, accentColor: '#2563eb' }}
+                            />
+                            Mapa para arquivo (exames já liberados)
+                        </label>
+                        {archiveMode && (
+                            <span style={{ fontSize: '0.8rem', color: '#475569' }}>
+                                Somente liberados. Informe a faixa de protocolos. Não cria lote operacional.
+                            </span>
+                        )}
+                    </div>
+                )}
             </div>
 
             <div className="lab-summary-row">
@@ -2251,9 +2360,18 @@ const LaboratorioMapas = () => {
 
                 {/* Prévia */}
                 <div className="lab-print-preview-container" ref={previewRef}>
-                    <div className="lab-print-actions">
-                        <span className="lab-preview-title">Prévia do Lote</span>
+                    <div className="lab-print-actions" style={selectedLote?.isArchive ? { flexWrap: 'wrap', gap: '8px' } : undefined}>
+                        <span className="lab-preview-title">{selectedLote?.isArchive ? 'Prévia do Mapa para Arquivo' : 'Prévia do Lote'}</span>
                         <div className="lab-preview-btn-group">
+                            {selectedLote?.isArchive && (
+                                <button
+                                    className="lab-btn lab-btn-sm lab-btn-primary"
+                                    onClick={() => handleImprimirDocumento(selectedLote)}
+                                    disabled={!previewHasRenderableExams}
+                                >
+                                    <Printer size={14} /> Imprimir arquivo
+                                </button>
+                            )}
                             {selectedLote?.status === 'PENDING' && previewInspection && !previewHasRenderableExams && canWriteLaboratorio(tenantLink?.role) && (
                                 <button
                                     className="lab-btn lab-btn-sm lab-btn-danger"
@@ -2356,7 +2474,13 @@ const LaboratorioMapas = () => {
                                         </div>
                                     </div>
                                     <div className="header-bottom">
-                                        <h2>MAPA DE TRABALHO COLETIVO</h2>
+                                        <h2>{selectedLote.isArchive ? 'MAPA DE TRABALHO — ARQUIVO' : 'MAPA DE TRABALHO COLETIVO'}</h2>
+                                        {selectedLote.isArchive && (
+                                            <div style={{ fontSize: '0.8rem', margin: '6px 0', color: '#334155' }}>
+                                                <strong>EMISSÃO RETROATIVA — EXAMES JÁ LIBERADOS</strong>
+                                                <div>Reconstituído em {formatDateTime(previewSnap.metadata?.generated_at)} a partir do cadastro atual. Campos de trabalho em branco; não substitui o laudo.</div>
+                                            </div>
+                                        )}
                                         <span className="lab-paper-sector-badge">SETOR: {(previewSnap.metadata?.sector?.name || 'DESCONHECIDO').toUpperCase()} | DATA REF: {formatDate(previewSnap.metadata?.reference_date)}</span>
                                     </div>
                                 </div>
@@ -2390,7 +2514,7 @@ const LaboratorioMapas = () => {
 
                                     return blocksToRender.map((pat, idx) => {
                                         const resolvedObs = resolveBlockObservation(pat, previewUsesProtocolLayout, attendanceNotesById);
-                                        const resolvedName = resolvePatientDisplayName(pat, patientNamesById);
+                                        const resolvedName = resolvePatientDisplayName(pat, selectedLote.isArchive ? null : patientNamesById);
                                         const protocolDisplay = formatProtocolDisplay(pat.protocol_number, 'Não informado');
                                         const secondaryCode = pat?.code !== null && pat?.code !== undefined && String(pat.code).trim() !== ''
                                             ? String(pat.code).trim()

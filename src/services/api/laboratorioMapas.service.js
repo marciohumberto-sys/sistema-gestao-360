@@ -244,6 +244,22 @@ class LaboratorioMapasService {
         }
     }
 
+    // Mapa retroativo: somente leitura, sem criar ou alterar lotes operacionais.
+    async gerarMapaParaArquivo({ tenantId, referenceDate, sectorId, startProtocol, endProtocol }) {
+        if (!tenantId || !referenceDate || !sectorId || !startProtocol || !endProtocol) {
+            throw new Error("Informe tenant, data, setor e a faixa de protocolos.");
+        }
+        const { data, error } = await supabase.rpc('rpc_lab_preview_released_map_archive', {
+            p_tenant_id: tenantId,
+            p_reference_date: referenceDate,
+            p_sector_id: sectorId,
+            p_start_protocol: startProtocol,
+            p_end_protocol: endProtocol
+        });
+        if (error) throw error;
+        return data;
+    }
+
     // Chama a RPC para marcar como impresso
     async marcarLoteComoImpresso({ tenantId, batchId }) {
         try {
