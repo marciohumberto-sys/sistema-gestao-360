@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from 'react';
+import { flushSync } from 'react-dom';
 import { formatCpf } from '../../utils/formatters';
 import { 
     CheckCircle2, AlertTriangle, Search, RefreshCw, 
@@ -21,6 +22,10 @@ import {
 } from '../../utils/citologiaHelpers';
 import { useAuth } from '../../context/AuthContext';
 import { canWriteLaboratorio } from '../../utils/laboratorioAcl';
+
+const RECOLETA_ENABLED = import.meta.env.VITE_LAB_RECOLETA_ENABLED === 'true';
+const reportSnapshotKey = ex => JSON.stringify([ex?.id, ex?.collection_version, ex?.status, ex?.released_at, ex?.typed_at, ex?.checked_at]);
+const reportError = error => error?.code === '40001' ? 'O laudo foi alterado. Atualize a pesquisa e tente novamente.' : 'Não foi possível validar a operação do laudo. Atualize a pesquisa e tente novamente.';
 
 const getLocalDateInputValue = (date = new Date()) => {
     const year = date.getFullYear();
@@ -963,7 +968,9 @@ const LaudoCitologia = ({
                         <div className="laudo-citologia-protocol-box">
                             <span className="laudo-citologia-protocol-label">{block.collectionDateLabel}:</span>{' '}
                             <span className="laudo-citologia-protocol-value">
-                                {block.collectionDateValue || 'Não informada'}
+                                {RECOLETA_ENABLED && selectedExam?.collection_version > 0
+                                    ? [formatDateOnlyBR(selectedExam.collection_date), formatTimeOnly(selectedExam.collection_time)].filter(Boolean).join(' ')
+                                    : (block.collectionDateValue || 'Não informada')}
                             </span>
                         </div>
                     </div>
@@ -1505,7 +1512,7 @@ const LaudoExameSimples = ({ selectedExam, examDetails, loadingDetails, formatDa
         }
 
         return () => { isMounted = false; };
-    }, [selectedExam?.id, selectedExam?.patient_id, examDetails]);
+    }, [selectedExam?.id, selectedExam?.patient_id, selectedExam?.collection_version, selectedExam?.collection_date, selectedExam?.collection_time, examDetails]);
 
     // Format Collection Date
     const cDate = selectedExam?.collection_date ?? selectedExam?.attendance_date ?? selectedExam?.attendance_exam?.collection_date;
@@ -2242,6 +2249,11 @@ const LaboratorioLaudos = () => {
     const activeCategoryRef = useRef(LAB_EXAM_CATEGORIES.GERAIS);
     const searchRequestIdRef = useRef(0);
     const detailRequestIdRef = useRef(0);
+    const loadedReportRef = useRef(null);
+    const emissionSelectionRef = useRef({ key: null, generation: 0 });
+    const emissionTenantRef = useRef(currentTenantId);
+    emissionTenantRef.current = currentTenantId;
+    const emissionLockRef = useRef(false);
     const completePreviewRequestIdRef = useRef(0);
 
     const [searchFilters, setSearchFilters] = useState({
@@ -2323,7 +2335,17 @@ const LaboratorioLaudos = () => {
     const batchContainerRef = useRef(null);
     const batchRenderResolverRef = useRef(null);
 
-    const emissionAtDate = useMemo(() => new Date().toISOString(), [selectedExam?.id, batchContext]);
+    const [emissionOverride, setEmissionOverride] = useState(null);
+    const previewEmissionAt = useMemo(() => new Date().toISOString(), [selectedExam?.id]);
+    const emissionAtDate = batchContext?.emissionAt ??
+        (emissionOverride?.examId === selectedExam?.id && emissionOverride?.at
+            ? emissionOverride.at
+            : previewEmissionAt);
+
+    // Atualiza a data do documento no DOM antes da captura/impressão.
+    const stampEmission = (at = new Date().toISOString()) => {
+        flushSync(() => setEmissionOverride({ examId: selectedExam?.id, at }));
+    };
     const [completeExamDataById, setCompleteExamDataById] = useState({});
     const [loadingCompletePreview, setLoadingCompletePreview] = useState(false);
     const completeExamDataCacheRef = useRef({});
@@ -2886,18 +2908,25 @@ const LaboratorioLaudos = () => {
         try {
             setSelectedExam(exam);
             setLoadingDetails(true);
-            const detalhes = await laboratorioLaudosService.carregarDetalhesLaudo(exam.id);
+            if (RECOLETA_ENABLED) {
+                loadedReportRef.current = null;
+                setExamDetails([]);
+            }
+            const detalhes = RECOLETA_ENABLED
+                ? await laboratorioLaudosService.carregarDetalhesLaudoVersionado(exam)
+                : await laboratorioLaudosService.carregarDetalhesLaudo(exam.id);
             if (detailReqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
                 return;
             }
             setExamDetails(detalhes);
+            if (RECOLETA_ENABLED) loadedReportRef.current = { key: reportSnapshotKey(exam), requestId: detailReqId };
             setFeedbackMsg(null);
         } catch (error) {
             if (detailReqId !== detailRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
                 return;
             }
             console.error('Erro ao carregar detalhes', error);
-            setFeedbackMsg({ type: 'error', text: 'Erro ao carregar os parâmetros do laudo.' });
+            setFeedbackMsg({ type: 'error', text: RECOLETA_ENABLED ? reportError(error) : 'Erro ao carregar os parâmetros do laudo.' });
             setTimeout(() => setFeedbackMsg(null), 3000);
         } finally {
             if (detailReqId === detailRequestIdRef.current) {
@@ -2914,7 +2943,16 @@ const LaboratorioLaudos = () => {
         
         try {
             setSaving(true);
-            const resultData = await laboratorioLaudosService.liberarLaudo(selectedExam.id);
+            const requestId = detailRequestIdRef.current;
+            if (RECOLETA_ENABLED) assertIndividualReportLoaded(selectedExam);
+            const resultData = RECOLETA_ENABLED
+                ? await laboratorioLaudosService.liberarLaudoVersionado(selectedExam.id, selectedExam.collection_version)
+                : await laboratorioLaudosService.liberarLaudo(selectedExam.id);
+            if (RECOLETA_ENABLED && (requestId !== detailRequestIdRef.current || activeCategoryRef.current !== liberarCategory)) {
+                setSearchResults(prev => prev.map(ex => ex.id === selectedExam.id && reportSnapshotKey(ex) === reportSnapshotKey(selectedExam)
+                    ? { ...ex, status: 'LIBERADO', released_at: resultData.released_at } : ex));
+                return;
+            }
             
             const messageText = resultData.allLiberated 
                 ? 'Todos os laudos deste atendimento foram liberados. Atendimento finalizado.'
@@ -2932,6 +2970,10 @@ const LaboratorioLaudos = () => {
                     status: 'LIBERADO',
                     released_at: resultData?.released_at || new Date().toISOString()
                 };
+                if (RECOLETA_ENABLED) {
+                    loadedReportRef.current = { key: reportSnapshotKey(updatedExam), requestId };
+                    delete completeExamDataCacheRef.current[updatedExam.id];
+                }
                 setSelectedExam(updatedExam);
                 setSearchResults(prev => prev.map(ex => ex.id === updatedExam.id ? updatedExam : ex));
             }
@@ -2959,7 +3001,7 @@ const LaboratorioLaudos = () => {
 
         } catch (error) {
             console.error('Erro ao liberar laudo', error);
-            setFeedbackMsg({ type: 'error', text: 'Erro ao liberar laudo. Tente novamente.' });
+            setFeedbackMsg({ type: 'error', text: RECOLETA_ENABLED ? reportError(error) : 'Erro ao liberar laudo. Tente novamente.' });
             setTimeout(() => setFeedbackMsg(null), 3000);
         } finally {
             setSaving(false);
@@ -2982,8 +3024,36 @@ const LaboratorioLaudos = () => {
     const completePreviewExamData = useMemo(() => {
         return selectedExamsForReport
             .map(exam => completeExamDataById[exam.id])
-            .filter(Boolean);
+            .filter(Boolean)
+            .filter(item => !RECOLETA_ENABLED || selectedExamsForReport.some(ex => reportSnapshotKey(ex) === reportSnapshotKey(item.exam)));
     }, [selectedExamsForReport, completeExamDataById]);
+
+    const assertIndividualReportLoaded = exam => {
+        if (!RECOLETA_ENABLED) return;
+        if (!exam || loadedReportRef.current?.key !== reportSnapshotKey(exam) ||
+            loadedReportRef.current?.requestId !== detailRequestIdRef.current) {
+            throw new Error('Os detalhes do laudo não correspondem à coleta selecionada. Recarregue o exame.');
+        }
+    };
+    const assertCompleteReportLoaded = exams => {
+        if (!RECOLETA_ENABLED) return;
+        if (!exams.length || exams.length !== completePreviewExamData.length ||
+            exams.some(ex => !completePreviewExamData.some(item => reportSnapshotKey(ex) === reportSnapshotKey(item.exam)))) {
+            throw new Error('A prévia está desatualizada. Prepare novamente os laudos.');
+        }
+    };
+    const emissionSelectionKey = JSON.stringify([currentTenantId, activeCategory, selectedProtocol?.protocolo,
+        previewMode, reportSnapshotKey(selectedExam), selectedExamsForReport.map(reportSnapshotKey), detailRequestIdRef.current]);
+    if (emissionSelectionRef.current.key !== emissionSelectionKey) {
+        emissionSelectionRef.current = { key: emissionSelectionKey, generation: emissionSelectionRef.current.generation + 1 };
+    }
+    const emissionSelectionGeneration = emissionSelectionRef.current.generation;
+    const assertEmissionSelection = () => {
+        if (RECOLETA_ENABLED && (emissionSelectionRef.current.generation !== emissionSelectionGeneration ||
+            emissionSelectionRef.current.key !== emissionSelectionKey)) {
+            throw new Error('A seleção mudou durante a emissão. Tente novamente.');
+        }
+    };
 
     const isCompletePreviewReady =
         previewMode === 'complete' &&
@@ -3581,7 +3651,7 @@ const LaboratorioLaudos = () => {
         }
 
         const missingExams = examsWithIds.filter(
-            ({ resultId }) => !completeExamDataCacheRef.current[resultId]
+            ({ resultId }) => RECOLETA_ENABLED || !completeExamDataCacheRef.current[resultId]
         );
 
         if (missingExams.length === 0) {
@@ -3596,7 +3666,9 @@ const LaboratorioLaudos = () => {
             const loadedEntries = await Promise.all(
                 missingExams.map(async ({ exam, resultId }) => {
                     const details =
-                        await laboratorioLaudosService.carregarDetalhesLaudo(resultId);
+                        RECOLETA_ENABLED
+                            ? await laboratorioLaudosService.carregarDetalhesLaudoVersionado(exam)
+                            : await laboratorioLaudosService.carregarDetalhesLaudo(resultId);
 
                     let completeSignatureSignedUrl = null;
                     const signaturePath = exam.responsible_signature_path;
@@ -3979,6 +4051,10 @@ const LaboratorioLaudos = () => {
             };
 
             try {
+                if (RECOLETA_ENABLED) {
+                    assertCompleteReportLoaded(validCompleteExams);
+                    assertEmissionSelection();
+                }
                 setGeneratingPdf(true);
 
                 if (document.fonts?.ready) {
@@ -4133,8 +4209,14 @@ const LaboratorioLaudos = () => {
                     };
                 }
 
+                let recordedAt = null;
+                if (RECOLETA_ENABLED) {
+                    assertEmissionSelection();
+                    recordedAt = await laboratorioLaudosService.registrarEmissaoVersionada(currentTenantId, validCompleteExams, 'DOWNLOAD');
+                    assertEmissionSelection();
+                }
                 pdf.save(fileName);
-                handleActionSuccess('DOWNLOAD', validCompleteExams.map(ex => ex.id));
+                handleActionSuccess('DOWNLOAD', validCompleteExams.map(ex => ex.id), recordedAt);
             } catch (error) {
                 console.error(
                     'Erro ao gerar PDF da Prévia completa:',
@@ -4143,14 +4225,14 @@ const LaboratorioLaudos = () => {
 
                 setFeedbackMsg({
                     type: 'error',
-                    text: 'Não foi possível gerar o PDF da Prévia completa.'
+                    text: RECOLETA_ENABLED ? reportError(error) : 'Não foi possível gerar o PDF da Prévia completa.'
                 });
             } finally {
                 setGeneratingPdf(false);
             }
         };
 
-    const handleActionSuccess = async (action, explicitExamIds = null) => {
+    const handleActionSuccess = async (action, explicitExamIds = null, recordedAt = null) => {
         const targetCategory = activeCategoryRef.current;
         const validCategoryExamIds = new Set();
 
@@ -4170,12 +4252,14 @@ const LaboratorioLaudos = () => {
         if (ids.length === 0) return;
         
         try {
-            await laboratorioLaudosService.registrarAcaoLaudos(ids, action);
+            if (!RECOLETA_ENABLED) await laboratorioLaudosService.registrarAcaoLaudos(ids, action);
+            else if (!recordedAt) return;
             if (activeCategoryRef.current !== targetCategory) return;
-            const now = new Date().toISOString();
+            const now = recordedAt || new Date().toISOString();
             
             setSearchResults(prev => prev.map(laudo => {
-                if (ids.includes(laudo.id)) {
+                if (ids.includes(laudo.id) && (!RECOLETA_ENABLED ||
+                    [selectedExam, ...(selectedProtocol?.exams || [])].some(ex => ex && reportSnapshotKey(ex) === reportSnapshotKey(laudo)))) {
                     return {
                         ...laudo,
                         last_printed_at: action === 'PRINT' ? now : laudo.last_printed_at,
@@ -4186,7 +4270,7 @@ const LaboratorioLaudos = () => {
             }));
             
             if (selectedExam && ids.includes(selectedExam.id)) {
-                setSelectedExam(prev => ({
+                setSelectedExam(prev => RECOLETA_ENABLED && (!prev || reportSnapshotKey(prev) !== reportSnapshotKey(selectedExam)) ? prev : ({
                     ...prev,
                     last_printed_at: action === 'PRINT' ? now : prev?.last_printed_at,
                     last_downloaded_at: action === 'DOWNLOAD' ? now : prev?.last_downloaded_at
@@ -4197,14 +4281,15 @@ const LaboratorioLaudos = () => {
         }
     };
 
-    const handleActionSuccessBatch = async (ids, action, expectedCategory = activeCategoryRef.current) => {
+    const handleActionSuccessBatch = async (ids, action, expectedCategory = activeCategoryRef.current, recordedAt = null, emittedExams = []) => {
         if (!ids || ids.length === 0) return;
         try {
-            await laboratorioLaudosService.registrarAcaoLaudos(ids, action);
+            if (!RECOLETA_ENABLED) await laboratorioLaudosService.registrarAcaoLaudos(ids, action);
+            else if (!recordedAt) return;
             if (activeCategoryRef.current !== expectedCategory) return;
-            const now = new Date().toISOString();
+            const now = recordedAt || new Date().toISOString();
             setSearchResults(prev => prev.map(laudo => {
-                if (ids.includes(laudo.id)) {
+                if (ids.includes(laudo.id) && (!RECOLETA_ENABLED || emittedExams.some(ex => reportSnapshotKey(ex) === reportSnapshotKey(laudo)))) {
                     return { ...laudo, last_downloaded_at: action === 'DOWNLOAD' ? now : laudo.last_downloaded_at };
                 }
                 return laudo;
@@ -4215,10 +4300,15 @@ const LaboratorioLaudos = () => {
     };
 
     const handleDownloadPdf = async () => {
-        if (generatingPdf) return;
+        if (generatingPdf || (RECOLETA_ENABLED && emissionLockRef.current)) return;
         
         if (previewMode === 'complete') {
-            await handleDownloadCompletePreviewPdf();
+            if (RECOLETA_ENABLED) emissionLockRef.current = true;
+            try {
+                stampEmission();
+                await handleDownloadCompletePreviewPdf();
+            }
+            finally { if (RECOLETA_ENABLED) emissionLockRef.current = false; }
             return;
         }
         const targetCategory = activeCategoryRef.current;
@@ -4226,6 +4316,12 @@ const LaboratorioLaudos = () => {
         if (!matchesExamCategory(getExamCode(selectedExam), targetCategory)) return;
         
         try {
+            if (RECOLETA_ENABLED) {
+                emissionLockRef.current = true;
+                assertIndividualReportLoaded(selectedExam);
+                assertEmissionSelection();
+            }
+            stampEmission();
             setGeneratingPdf(true);
             const protocolo = formatProtocolDisplay(selectedExam.protocolo, '') || selectedExam.attendance_id || selectedExam.id || 'sem_protocolo';
             const exame = selectedExam.exameCodigo || 'exame';
@@ -4239,24 +4335,34 @@ const LaboratorioLaudos = () => {
                 .replace(/_+$/g, '') || 'PACIENTE';
             const filename = `laudo_${protocolo}_${exame}_${paciente}.pdf`;
 
-            await generateIndividualLaudoPdf({
+            const generated = await generateIndividualLaudoPdf({
                 sourceElement: laudoRef.current,
                 selectedExam,
-                filename
+                filename,
+                ...(RECOLETA_ENABLED ? { savePdf: false } : {})
             });
-
-            handleActionSuccess('DOWNLOAD', [selectedExam.id]);
+            let recordedAt = null;
+            if (RECOLETA_ENABLED) {
+                assertEmissionSelection();
+                recordedAt = await laboratorioLaudosService.registrarEmissaoVersionada(currentTenantId, [selectedExam], 'DOWNLOAD');
+                assertEmissionSelection();
+                generated.pdf.save(filename);
+            }
+            handleActionSuccess('DOWNLOAD', [selectedExam.id], recordedAt);
         } catch (error) {
             console.error('Erro ao gerar PDF:', error);
-            setFeedbackMsg({ type: 'error', text: 'Erro ao gerar PDF. Tente novamente.' });
+            setFeedbackMsg({ type: 'error', text: RECOLETA_ENABLED ? reportError(error) : 'Erro ao gerar PDF. Tente novamente.' });
             setTimeout(() => setFeedbackMsg(null), 3000);
         } finally {
             setGeneratingPdf(false);
+            if (RECOLETA_ENABLED) emissionLockRef.current = false;
         }
     };
     const handleBatchDownload = async () => {
-        if (selectedBatchExams.size === 0 || isBatchDownloading) return;
+        if (selectedBatchExams.size === 0 || isBatchDownloading || (RECOLETA_ENABLED && emissionLockRef.current)) return;
+        if (RECOLETA_ENABLED) emissionLockRef.current = true;
         const batchCategory = activeCategoryRef.current;
+        const batchEmissionAt = new Date().toISOString();
         setIsBatchDownloading(true);
         setBatchProgress({ current: 0, total: selectedBatchExams.size });
 
@@ -4287,10 +4393,12 @@ const LaboratorioLaudos = () => {
                     const loadedEntries = await Promise.all(
                         releasedExams.map(async ex => {
                             const resultId = ex.id ?? ex.result_id ?? ex.resultId;
-                            if (completeExamDataCacheRef.current[resultId]) {
+                            if (!RECOLETA_ENABLED && completeExamDataCacheRef.current[resultId]) {
                                 return [resultId, completeExamDataCacheRef.current[resultId]];
                             }
-                            const details = await laboratorioLaudosService.carregarDetalhesLaudo(resultId);
+                            const details = RECOLETA_ENABLED
+                                ? await laboratorioLaudosService.carregarDetalhesLaudoVersionado(ex)
+                                : await laboratorioLaudosService.carregarDetalhesLaudo(resultId);
                             let completeSignatureSignedUrl = null;
                             const signaturePath = ex.responsible_signature_path;
                             if (signaturePath) {
@@ -4314,7 +4422,7 @@ const LaboratorioLaudos = () => {
                     const loadedDataArr = loadedEntries.map(e => e[1]);
 
                     // 2. Etapa de Medição
-                    setBatchContext({ stage: 'measure', data: loadedDataArr, protocol: group, paginationPlan: null });
+                    setBatchContext({ stage: 'measure', data: loadedDataArr, protocol: group, paginationPlan: null, emissionAt: batchEmissionAt });
                     
                     // Sinal de BATCH RENDER READY
                     await new Promise(resolve => { batchRenderResolverRef.current = resolve; });
@@ -4330,7 +4438,7 @@ const LaboratorioLaudos = () => {
                     const { normalizedPages } = calculatePaginationPlan(root, loadedDataArr);
 
                     // 3. Etapa de Paginação (Renderização)
-                    setBatchContext({ stage: 'render', data: loadedDataArr, protocol: group, paginationPlan: normalizedPages });
+                    setBatchContext({ stage: 'render', data: loadedDataArr, protocol: group, paginationPlan: normalizedPages, emissionAt: batchEmissionAt });
                     
                     // Sinal de BATCH RENDER READY
                     await new Promise(resolve => { batchRenderResolverRef.current = resolve; });
@@ -4402,6 +4510,7 @@ const LaboratorioLaudos = () => {
                     zip.file(pdfFileName, blob);
                     includedEntries.push({
                         fileName: pdfFileName,
+                        exams: releasedExams,
                         examIds: releasedExams
                             .map(ex => ex.id ?? ex.result_id ?? ex.resultId)
                             .filter(Boolean)
@@ -4447,6 +4556,14 @@ const LaboratorioLaudos = () => {
             
             const zipFileName = `LAUDOS_${nomePostoSafe}_${dataFormatada}.zip`;
             
+            let recordedAt = null;
+            let verifiedExams = [];
+            if (RECOLETA_ENABLED) {
+                if (activeCategoryRef.current !== batchCategory || emissionTenantRef.current !== currentTenantId) throw new Error('O contexto mudou durante o download.');
+                verifiedExams = includedEntries.filter(entry => Boolean(zip.file(entry.fileName))).flatMap(entry => entry.exams);
+                recordedAt = await laboratorioLaudosService.registrarEmissaoVersionada(currentTenantId, verifiedExams, 'DOWNLOAD');
+                if (activeCategoryRef.current !== batchCategory || emissionTenantRef.current !== currentTenantId) throw new Error('O contexto mudou durante o download.');
+            }
             const link = document.createElement('a');
             link.href = URL.createObjectURL(zipBlob);
             link.download = zipFileName;
@@ -4456,7 +4573,7 @@ const LaboratorioLaudos = () => {
             URL.revokeObjectURL(link.href);
 
             if (verifiedExamIds.length > 0) {
-                await handleActionSuccessBatch(verifiedExamIds, 'DOWNLOAD', batchCategory);
+                await handleActionSuccessBatch(verifiedExamIds, 'DOWNLOAD', batchCategory, recordedAt, verifiedExams);
             }
 
             setFeedbackMsg({ type: 'success', text: 'Download em lote concluído com sucesso.' });
@@ -4464,11 +4581,12 @@ const LaboratorioLaudos = () => {
 
         } catch (error) {
             console.error('Erro na geração em lote:', error);
-            setFeedbackMsg({ type: 'error', text: 'Erro ao gerar PDFs. Tente novamente.' });
+            setFeedbackMsg({ type: 'error', text: RECOLETA_ENABLED ? reportError(error) : 'Erro ao gerar PDFs. Tente novamente.' });
         } finally {
             setIsBatchDownloading(false);
             setBatchProgress(null);
             setBatchContext(null);
+            if (RECOLETA_ENABLED) emissionLockRef.current = false;
         }
     };
 
@@ -5033,10 +5151,11 @@ const LaboratorioLaudos = () => {
                                                 <button
                                                     type="button"
                                                     className="laudos-action-btn laudos-action-btn-icon"
-                                                    onClick={() => {
-                                                        if (isPrinting) return;
+                                                    onClick={async () => {
+                                                        if (isPrinting || (RECOLETA_ENABLED && emissionLockRef.current)) return;
                                                         const targetCategory = activeCategoryRef.current;
                                                         let printedIds = [];
+                                                        let printedExams = [];
 
                                                         if (previewMode === 'complete') {
                                                             if (!canPrintCompletePreview) return;
@@ -5050,6 +5169,7 @@ const LaboratorioLaudos = () => {
                                                                 return;
                                                             }
                                                             printedIds = validComplete.map(ex => ex.id);
+                                                            printedExams = validComplete;
                                                         } else {
                                                             if (
                                                                 !selectedExam ||
@@ -5058,13 +5178,27 @@ const LaboratorioLaudos = () => {
                                                                 return;
                                                             }
                                                             printedIds = [selectedExam.id];
+                                                            printedExams = [selectedExam];
                                                         }
                                                     
                                                         setIsPrinting(true);
                                                         try {
+                                                            let recordedAt = null;
+                                                            if (RECOLETA_ENABLED) {
+                                                                emissionLockRef.current = true;
+                                                                if (previewMode === 'complete') assertCompleteReportLoaded(printedExams);
+                                                                else assertIndividualReportLoaded(selectedExam);
+                                                                assertEmissionSelection();
+                                                                recordedAt = await laboratorioLaudosService.registrarEmissaoVersionada(currentTenantId, printedExams, 'PRINT');
+                                                                assertEmissionSelection();
+                                                            }
+                                                            stampEmission(recordedAt || new Date().toISOString());
                                                             window.print();
-                                                            handleActionSuccess('PRINT', printedIds);
+                                                            handleActionSuccess('PRINT', printedIds, recordedAt);
+                                                        } catch (error) {
+                                                            setFeedbackMsg({ type: 'error', text: reportError(error) });
                                                         } finally {
+                                                            if (RECOLETA_ENABLED) emissionLockRef.current = false;
                                                             setTimeout(() => {
                                                                 setIsPrinting(false);
                                                             }, 500);

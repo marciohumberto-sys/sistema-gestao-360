@@ -2017,7 +2017,7 @@ const LaboratorioMapas = () => {
             <div className="lab-card lab-filters-card">
                 <div className="lab-filters-grid">
                     <div className="lab-filter-item">
-                        <label>Data</label>
+                        <label>{import.meta.env.VITE_LAB_RECOLETA_ENABLED === 'true' ? 'Data da coleta' : 'Data'}</label>
                         <input
                             type="date"
                             value={filters.data}

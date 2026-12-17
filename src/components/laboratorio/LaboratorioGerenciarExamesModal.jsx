@@ -14,7 +14,8 @@ import {
     Printer,
     Search,
     PlusCircle,
-    Info
+    Info,
+    History
 } from 'lucide-react';
 import { 
     laboratorioGerenciarExamesService, 
@@ -24,6 +25,13 @@ import { formatAttendanceOrigin } from '../../utils/laboratorioHelpers';
 import { useAuth } from '../../context/AuthContext';
 import { canWriteLaboratorio } from '../../utils/laboratorioAcl';
 import './LaboratorioGerenciarExamesModal.css';
+import ModalSolicitarRecoleta, { isLabRecoletaEnabled, RECOLETA_ORIGIN_STAGES } from './ModalSolicitarRecoleta';
+import ModalHistoricoRecoletas from './ModalHistoricoRecoletas';
+import { RegistrarRecoletaModal, buildRecoletaModalSnapshot, ROLES_CAN_REGISTER_RECOLETA } from './GerenciarRecoletas';
+import { laboratorioRecoletasService } from '../../services/api/laboratorioRecoletas.service';
+
+// Este modal é aberto por Resultados; não atribuir origem COLETA ou CONFERENCIA artificialmente.
+const RECOLETA_REQUEST_ROLES = new Set(['SUPERADMIN', 'ADMIN', 'GESTOR', 'ADMINISTRADOR', 'RECEPCAO', 'TECNICO', 'OPERADOR']);
 
 /**
  * Modal para Gerenciamento de Exames do Atendimento.
@@ -39,6 +47,35 @@ const LaboratorioGerenciarExamesModal = ({
 }) => {
     const { tenantLink, isSuperAdmin } = useAuth();
     const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
+    const recoletaEnabled = isLabRecoletaEnabled();
+    const normalizedRole = String(role).trim().toUpperCase();
+    const canRequestRecoleta = recoletaEnabled && RECOLETA_REQUEST_ROLES.has(normalizedRole) && canWriteLaboratorio(role);
+    const canRegisterRecoleta = recoletaEnabled && ROLES_CAN_REGISTER_RECOLETA.has(normalizedRole) && canWriteLaboratorio(role);
+    const [recoletaTarget, setRecoletaTarget] = useState(null);
+    const [registerTarget, setRegisterTarget] = useState(null);
+    const [historyTarget, setHistoryTarget] = useState(null);
+    const [recoletaBusy, setRecoletaBusy] = useState(false);
+    const [recoletaError, setRecoletaError] = useState(null);
+    const recoletaLookupRef = useRef(0);
+    const dataLoadRef = useRef(0);
+    const loadedScopeRef = useRef(null);
+    const recoletaLockRef = useRef(false);
+    const scope = `${tenantId || ''}:${attendanceId || ''}:${normalizedRole}:${isOpen}:${recoletaEnabled}`;
+    const scopeRef = useRef(scope);
+    scopeRef.current = scope;
+    const childOpen = Boolean(recoletaTarget || registerTarget || historyTarget || recoletaBusy);
+    useEffect(() => {
+        recoletaLookupRef.current += 1;
+        dataLoadRef.current += 1;
+        loadedScopeRef.current = null;
+        recoletaLockRef.current = false;
+        setRecoletaTarget(null);
+        setRegisterTarget(null);
+        setHistoryTarget(null);
+        setRecoletaBusy(false);
+        setRecoletaError(null);
+        return () => { recoletaLookupRef.current += 1; dataLoadRef.current += 1; };
+    }, [scope]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const [activeExams, setActiveExams] = useState([]);
@@ -78,6 +115,10 @@ const LaboratorioGerenciarExamesModal = ({
     const cancelReasonRef = useRef(null);
 
     const carregarDados = useCallback(async () => {
+        const requestId = ++dataLoadRef.current;
+        const requestScope = scope;
+        const isCurrent = () => dataLoadRef.current === requestId && scopeRef.current === requestScope;
+        loadedScopeRef.current = null;
         if (!attendanceId || !tenantId) {
             setError('Identificador do atendimento ou do tenant não informado.');
             setLoading(false);
@@ -93,6 +134,8 @@ const LaboratorioGerenciarExamesModal = ({
                 laboratorioGerenciarExamesService.listarExamesDisponiveis(tenantId)
             ]);
 
+            if (!isCurrent()) return;
+            loadedScopeRef.current = requestScope;
             setActiveExams(atendimentoData.activeExams || []);
             setCancelledExams(atendimentoData.cancelledExams || []);
             setLegacyIssues(atendimentoData.legacyIssues || []);
@@ -103,12 +146,13 @@ const LaboratorioGerenciarExamesModal = ({
             });
             setAvailableExams(disponiveisData || []);
         } catch (err) {
+            if (!isCurrent()) return;
             console.error('[LaboratorioGerenciarExamesModal] Erro ao listar exames:', err);
             setError(err.message || 'Falha ao consultar exames do atendimento.');
         } finally {
-            setLoading(false);
+            if (isCurrent()) setLoading(false);
         }
-    }, [attendanceId, tenantId]);
+    }, [attendanceId, tenantId, scope]);
 
     useEffect(() => {
         if (isOpen) {
@@ -172,7 +216,7 @@ const LaboratorioGerenciarExamesModal = ({
 
         const handleKeyDown = (e) => {
             if (e.key === 'Escape') {
-                if (isAdding || isCancelling || isRestoring) return;
+                if (isAdding || isCancelling || isRestoring || childOpen) return;
                 if (cancellingExam) {
                     e.preventDefault();
                     e.stopPropagation();
@@ -198,7 +242,7 @@ const LaboratorioGerenciarExamesModal = ({
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [isOpen, isAdding, isCancelling, isRestoring, cancellingExam, restoringExam, suggestions.length, searchInput, onClose]);
+    }, [isOpen, isAdding, isCancelling, isRestoring, cancellingExam, restoringExam, suggestions.length, searchInput, onClose, childOpen]);
 
     // Situação de disponibilidade do exame cruzando com o atendimento e a seleção temporária
     const getExamAvailability = useCallback((examId) => {
@@ -355,7 +399,7 @@ const LaboratorioGerenciarExamesModal = ({
     // Execução da adição de exames via RPC
     const handleAdicionarExames = async () => {
         if (!canWriteLaboratorio(role)) return;
-        if (isAdding || selectedExams.length === 0 || !attendanceId) return;
+        if (childOpen || isAdding || selectedExams.length === 0 || !attendanceId) return;
 
         try {
             setIsAdding(true);
@@ -405,7 +449,7 @@ const LaboratorioGerenciarExamesModal = ({
 
     // Abertura do diálogo de confirmação de cancelamento
     const handleOpenCancelConfirmation = (exam) => {
-        if (isAdding || isCancelling) return;
+        if (childOpen || isAdding || isCancelling) return;
         setCancellingExam(exam);
         setCancelReason('');
         setCancelError(null);
@@ -492,7 +536,7 @@ const LaboratorioGerenciarExamesModal = ({
 
     // Abertura do diálogo de confirmação de restauração
     const handleOpenRestoreConfirmation = (exam) => {
-        if (!exam || !exam.canRestore || isAdding || isCancelling || isRestoring) return;
+        if (childOpen || !exam || !exam.canRestore || isAdding || isCancelling || isRestoring) return;
         setRestoringExam(exam);
         setRestoreError(null);
         setRestoreHint(null);
@@ -621,12 +665,13 @@ const LaboratorioGerenciarExamesModal = ({
 
         return (
             <span className={`lab-status-tag ${cssClass}`}>
-                {s}
+                {s === 'AGUARDANDO_RECOLETA' ? 'AGUARDANDO RECOLETA' : s}
             </span>
         );
     };
 
     const renderCancelSituation = (exam) => {
+        if (recoletaEnabled && exam.resultStatus === 'AGUARDANDO_RECOLETA') return null;
         if (exam.canCancel) {
             const examLabel = exam.examCode 
                 ? `${exam.examCode} — ${exam.examName || ''}` 
@@ -637,7 +682,7 @@ const LaboratorioGerenciarExamesModal = ({
                     type="button"
                     className="lab-gerenciar-btn-cancel-action"
                     onClick={() => handleOpenCancelConfirmation(exam)}
-                    disabled={isAdding || isCancelling}
+                    disabled={childOpen || isAdding || isCancelling}
                     title="Cancelar exame"
                     aria-label={`Cancelar exame ${examLabel}`}
                 >
@@ -695,7 +740,7 @@ const LaboratorioGerenciarExamesModal = ({
                     type="button"
                     className="lab-gerenciar-btn-restore-action"
                     onClick={() => handleOpenRestoreConfirmation(exam)}
-                    disabled={isAdding || isCancelling || isRestoring}
+                    disabled={childOpen || isAdding || isCancelling || isRestoring}
                     title="Restaurar exame"
                     aria-label={`Restaurar exame ${examLabel}`}
                 >
@@ -745,8 +790,85 @@ const LaboratorioGerenciarExamesModal = ({
     const origemAtendimento = formatAttendanceOrigin(attendance.attendance_origin) || attendance.attendance_origin || 'Não informada';
     const hasCancelled = cancelledExams.length > 0;
 
+    const makeExamContext = (exam) => ({
+        patientName: pacienteNome, patientCode: pacienteCodigo,
+        protocolNumber: protocolo, examCode: exam.examCode, examName: exam.examName
+    });
+    const canOpenRecoletaAction = loadedScopeRef.current === scope && !loading && !childOpen && !isAdding && !isCancelling && !isRestoring && !cancellingExam && !restoringExam;
+    const openRequest = (exam) => {
+        if (!canOpenRecoletaAction || !canRequestRecoleta || !exam.canRequestRecoleta) return;
+        setRecoletaError(null);
+        setRecoletaTarget({
+            ...makeExamContext(exam), protocolDisplay: protocolo, resultId: exam.resultId,
+            attendanceExamId: exam.attendanceExamId,
+            expectedCollectionVersion: exam.collectionVersion, hasCollectionVersion: true,
+            status: exam.resultStatus, collectionDate: exam.collectionVersion === 0 ? (exam.collectionDate || attendance.attendance_date) : exam.collectionDate,
+            originStage: RECOLETA_ORIGIN_STAGES.RESULTADOS
+        });
+    };
+    const openRegister = async (exam) => {
+        if (!canOpenRecoletaAction || !canRegisterRecoleta || recoletaLockRef.current ||
+            exam.resultStatus !== 'AGUARDANDO_RECOLETA' || exam.requestStatus !== 'AGUARDANDO_RECOLETA' ||
+            !Number.isInteger(exam.collectionVersion) || exam.collectionVersion <= 0) return;
+        recoletaLockRef.current = true;
+        setRecoletaBusy(true);
+        setRecoletaError(null);
+        const lookup = ++recoletaLookupRef.current;
+        const isCurrent = () => lookup === recoletaLookupRef.current && scopeRef.current === scope;
+        try {
+            const response = await laboratorioRecoletasService.listarRecoletas({
+                p_tenant_id: tenantId, p_attendance_exam_id: exam.attendanceExamId,
+                p_patient_id: null, p_status: 'PENDENTE', p_offset: 0, p_limit: 2
+            });
+            if (!isCurrent()) return;
+            const item = response?.items?.[0];
+            if (response?.items?.length !== 1 || response.hasMore || !item?.id ||
+                item.tenant_id !== tenantId || item.attendance_exam_id !== exam.attendanceExamId ||
+                item.result_id !== exam.resultId || item.status !== 'PENDENTE' ||
+                item.collection_version !== exam.collectionVersion || item.attempt_number !== exam.collectionVersion ||
+                item.result_status !== 'AGUARDANDO_RECOLETA' || item.exam_status !== 'AGUARDANDO_RECOLETA') {
+                throw new Error('A recoleta mudou ou está inconsistente. Atualize os exames antes de continuar.');
+            }
+            setRegisterTarget(buildRecoletaModalSnapshot(item));
+        } catch (err) {
+            if (isCurrent()) setRecoletaError(err?.message || 'Não foi possível consultar a recoleta.');
+        } finally {
+            if (isCurrent()) {
+                recoletaLockRef.current = false;
+                setRecoletaBusy(false);
+            }
+        }
+    };
+    const handleRecoletaDone = async (message) => {
+        if (scopeRef.current !== scope) return;
+        setRecoletaTarget(null);
+        setRegisterTarget(null);
+        setSuccessFeedback(message);
+        setRecoletaError(null);
+        await carregarDados();
+        if (scopeRef.current !== scope) return;
+        try { await onChanged?.(); }
+        catch (err) { console.error('[Gerenciar exames] Recoleta confirmada; falha ao atualizar tela de origem:', err); }
+    };
+    const renderRecoletaActions = (exam, cancelled = false) => {
+        if (!recoletaEnabled) return null;
+        const hasHistory = Number.isInteger(exam.collectionVersion) && exam.collectionVersion > 0;
+        const waiting = exam.resultStatus === 'AGUARDANDO_RECOLETA';
+        const showRequest = !cancelled && canRequestRecoleta && exam.canRequestRecoleta;
+        const showRegister = !cancelled && waiting && exam.requestStatus === 'AGUARDANDO_RECOLETA' && hasHistory && canRegisterRecoleta;
+        if (!showRequest && !showRegister && !hasHistory && !waiting) return null;
+        return (
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', marginTop: '4px' }}>
+                {showRequest && <button type="button" className="lab-gerenciar-btn-restore-action" disabled={!canOpenRecoletaAction} onClick={() => openRequest(exam)} title="Solicitar nova coleta para este exame"><RotateCcw size={13} /> Recoleta</button>}
+                {showRegister && <button type="button" className="lab-gerenciar-btn-restore-action" disabled={!canOpenRecoletaAction} onClick={() => openRegister(exam)}><CheckCircle2 size={13} /> Registrar coleta</button>}
+                {hasHistory && <button type="button" className="lab-gerenciar-btn-restore-action" disabled={!canOpenRecoletaAction} onClick={() => setHistoryTarget({ attendanceExamId: exam.attendanceExamId, examContext: makeExamContext(exam) })}><History size={13} /> Histórico</button>}
+                {waiting && !showRegister && <small>Consulte Atendimento → Recoletas</small>}
+            </div>
+        );
+    };
+
     return (
-        <div className="lab-gerenciar-modal-overlay" onClick={(isAdding || isCancelling || isRestoring) ? undefined : onClose}>
+        <div className="lab-gerenciar-modal-overlay" onClick={(isAdding || isCancelling || isRestoring || childOpen) ? undefined : onClose}>
             <div 
                 className="lab-gerenciar-modal-container" 
                 onClick={(e) => e.stopPropagation()}
@@ -761,8 +883,8 @@ const LaboratorioGerenciarExamesModal = ({
                         <button 
                             type="button" 
                             className="lab-gerenciar-close-btn" 
-                            onClick={(isAdding || isCancelling || isRestoring) ? undefined : onClose}
-                            disabled={isAdding || isCancelling || isRestoring}
+                            onClick={(isAdding || isCancelling || isRestoring || childOpen) ? undefined : onClose}
+                            disabled={isAdding || isCancelling || isRestoring || childOpen}
                             title="Fechar modal (Esc)"
                             aria-label="Fechar modal"
                         >
@@ -1026,7 +1148,7 @@ const LaboratorioGerenciarExamesModal = ({
                                                 type="button"
                                                 className="lab-btn lab-btn-primary lab-gerenciar-btn-add"
                                                 onClick={handleAdicionarExames}
-                                                disabled={selectedExams.length === 0 || isAdding || isCancelling || loading || !attendanceId}
+                                                disabled={childOpen || selectedExams.length === 0 || isAdding || isCancelling || loading || !attendanceId}
                                             >
                                                 {isAdding ? (
                                                     <>
@@ -1098,6 +1220,7 @@ const LaboratorioGerenciarExamesModal = ({
                                                             </td>
                                                             <td style={{ textAlign: 'center' }}>
                                                                 {renderCancelSituation(exam)}
+                                                                {renderRecoletaActions(exam)}
                                                             </td>
                                                         </tr>
                                                     ))}
@@ -1175,6 +1298,7 @@ const LaboratorioGerenciarExamesModal = ({
                                                             </td>
                                                             <td style={{ textAlign: 'center' }}>
                                                                 {renderRestoreSituation(exam)}
+                                                                {renderRecoletaActions(exam, true)}
                                                             </td>
                                                         </tr>
                                                     ))}
@@ -1257,13 +1381,18 @@ const LaboratorioGerenciarExamesModal = ({
                     )}
                 </div>
 
+                {recoletaEnabled && recoletaBusy && <div role="status" style={{ padding: '8px 16px' }}>Consultando a recoleta pendente...</div>}
+                {recoletaEnabled && recoletaError && <div className="lab-gerenciar-banner error" role="alert" style={{ margin: '8px 16px' }}>
+                    <AlertCircle size={15} /><span>{recoletaError}</span>
+                    <button type="button" className="lab-btn lab-btn-secondary" disabled={childOpen || loading} onClick={() => { setRecoletaError(null); carregarDados(); }}>Atualizar</button>
+                </div>}
                 {/* Footer */}
                 <div className="lab-gerenciar-modal-footer">
                     <button 
                         type="button" 
                         className="lab-gerenciar-btn-close" 
-                        onClick={(isAdding || isCancelling || isRestoring) ? undefined : onClose}
-                        disabled={isAdding || isCancelling || isRestoring}
+                        onClick={(isAdding || isCancelling || isRestoring || childOpen) ? undefined : onClose}
+                        disabled={isAdding || isCancelling || isRestoring || childOpen}
                     >
                         Fechar
                     </button>
@@ -1495,6 +1624,9 @@ const LaboratorioGerenciarExamesModal = ({
                         </div>
                     </div>
                 )}
+                {recoletaEnabled && recoletaTarget && <ModalSolicitarRecoleta isOpen target={recoletaTarget} onClose={() => { setRecoletaTarget(null); carregarDados(); }} onSuccess={() => handleRecoletaDone('Recoleta solicitada com sucesso.')} />}
+                {recoletaEnabled && registerTarget && <RegistrarRecoletaModal isOpen target={registerTarget} canRegister={canRegisterRecoleta} onClose={() => { setRegisterTarget(null); carregarDados(); }} onSuccess={handleRecoletaDone} />}
+                {recoletaEnabled && historyTarget && <ModalHistoricoRecoletas isOpen tenantId={tenantId} attendanceExamId={historyTarget.attendanceExamId} examContext={historyTarget.examContext} onClose={() => setHistoryTarget(null)} />}
             </div>
         </div>
     );

@@ -1,3 +1,4 @@
+import { recoletaDateEnabled, coletaRelation, collectionDateFromResult, matchesCollectionDate } from './laboratorioColetaData';
 import { supabase } from '../../lib/supabase';
 import {
     CITOLOGIA_EXAM_CODE,
@@ -12,6 +13,24 @@ import {
 } from '../../utils/laboratorioHelpers';
 
 const OPERATIONAL_PROTOCOL_REGEX = /^(?:LAB-)?\d{4}-\d+$/i;
+
+export const LAB_CONFERENCIA_VERSIONED_ACTIONS = Object.freeze({
+    CONFERIR: 'CONFERIR',
+    LIBERAR: 'LIBERAR',
+    REABRIR: 'REABRIR'
+});
+
+const pickCollectionVersionField = (row) => {
+    if (
+        row &&
+        typeof row === 'object' &&
+        Object.prototype.hasOwnProperty.call(row, 'collection_version') &&
+        row.collection_version !== undefined
+    ) {
+        return { collection_version: row.collection_version };
+    }
+    return {};
+};
 
 export function compareConferenciaProtocolsDesc(protocolA, protocolB, idA = '', idB = '') {
     const strA = protocolA === null || protocolA === undefined ? '' : String(protocolA).trim();
@@ -165,7 +184,7 @@ export const laboratorioConferenciaService = {
                     .eq('id', exactAttendanceId);
                 let exactResQuery = supabase
                     .from('lab_results')
-                    .select('id, tenant_id, attendance_id, exam_id, status, created_at, checked_by, released_by, responsible_name')
+                    .select('id, tenant_id, attendance_id, exam_id, status, collection_version, created_at, checked_by, released_by, responsible_name' + (recoletaDateEnabled() ? ',attendance_exam_id,' + coletaRelation : ''))
                     .eq('attendance_id', exactAttendanceId);
 
                 if (tenantId) {
@@ -268,6 +287,8 @@ export const laboratorioConferenciaService = {
                         exameMetodo: ex.method,
                         dataAtendimento: laboratorioConferenciaService.formatDateOnly(att.attendance_date),
                         status: r.status,
+                        ...pickCollectionVersionField(r),
+                        ...(recoletaDateEnabled() ? { attendance_exam_id: r.attendance_exam_id, collection_date: collectionDateFromResult(r, att.attendance_date) } : {}),
                         checked_by: r.checked_by,
                         released_by: r.released_by,
                         responsible_name: r.responsible_name,
@@ -340,11 +361,12 @@ export const laboratorioConferenciaService = {
                 : null;
 
             // Solicita pageLimit + 1 quando paginado para detectar `hasMore` sem COUNT(*) global
+            const useCollectionDates = recoletaDateEnabled() && Boolean(cleanDate);
             const rpcFetchLimit = hasExplicitLimit ? Math.min(1000, pageLimit + 1) : 1000;
             let attendances = [];
             let hasMore = false;
 
-            const { data: rpcAttendances, error: rpcErr } = await supabase.rpc('rpc_lab_list_attendances_by_protocol', {
+            const { data: rpcAttendances, error: rpcErr } = await supabase.rpc(useCollectionDates ? 'rpc_lab_list_attendances_recoleta' : 'rpc_lab_list_attendances_by_protocol', {
                 p_tenant_id: tenantId,
                 p_context: 'CONFERENCIA',
                 p_category: activeCategory || null,
@@ -362,7 +384,7 @@ export const laboratorioConferenciaService = {
             });
 
             if (rpcErr) {
-                if (rpcErr.code === 'PGRST202') {
+                if (rpcErr.code === 'PGRST202' && !useCollectionDates) {
                     console.warn('[LAB][CONFERENCIA] RPC rpc_lab_list_attendances_by_protocol ausente no banco; aplicando fallback local.');
                     let citologiaExamIds = [];
                     if (activeCategory) {
@@ -494,7 +516,7 @@ export const laboratorioConferenciaService = {
                     const chunk = attIds.slice(i, i + 100);
                     let q = supabase
                         .from('lab_results')
-                        .select('id, tenant_id, attendance_id, exam_id, status, created_at, checked_by, released_by, responsible_name')
+                        .select('id, tenant_id, attendance_id, exam_id, status, collection_version, created_at, checked_by, released_by, responsible_name' + (recoletaDateEnabled() ? ',attendance_exam_id,' + coletaRelation : ''))
                         .in('attendance_id', chunk);
                     if (effectiveTenantId) q = q.eq('tenant_id', effectiveTenantId);
                     q = applyStatusToResultsQuery(q);
@@ -515,7 +537,8 @@ export const laboratorioConferenciaService = {
             ]);
 
             patients = loadedPatients;
-            let results = loadedResults;
+            const attById = new Map(filteredAttendances.map(a => [a.id, a]));
+            let results = useCollectionDates ? loadedResults.filter(r => matchesCollectionDate(r, attById.get(r.attendance_id)?.attendance_date, cleanDate, cleanDate)) : loadedResults;
 
             if (results.length === 0) {
                 const empty = makeEmptyResult();
@@ -607,6 +630,8 @@ export const laboratorioConferenciaService = {
                     exameMetodo: ex.method,
                     dataAtendimento: laboratorioConferenciaService.formatDateOnly(att.attendance_date),
                     status: r.status,
+                    ...pickCollectionVersionField(r),
+                        ...(recoletaDateEnabled() ? { attendance_exam_id: r.attendance_exam_id, collection_date: collectionDateFromResult(r, att.attendance_date) } : {}),
                     checked_by: r.checked_by,
                     released_by: r.released_by,
                     responsible_name: r.responsible_name,
@@ -633,14 +658,47 @@ export const laboratorioConferenciaService = {
 
     carregarDetalhesResultado: async (resultId) => {
         try {
-            const { data: values, error } = await supabase
-                .from('lab_result_values')
-                .select('*')
-                .eq('result_id', resultId)
-                .order('display_order', { ascending: true });
-                
+            const { data: resultRow, error } = await supabase
+                .from('lab_results')
+                .select('id, status, collection_version, lab_result_values(*)' + (recoletaDateEnabled() ? ',attendance_exam_id,' + coletaRelation : ''))
+                .eq('id', resultId)
+                .order('display_order', { referencedTable: 'lab_result_values', ascending: true })
+                .maybeSingle();
+
             if (error) throw error;
-            return values || [];
+
+            const values = Array.isArray(resultRow?.lab_result_values)
+                ? [...resultRow.lab_result_values]
+                : [];
+            values.sort((a, b) => {
+                const orderA =
+                    a?.display_order === null || a?.display_order === undefined
+                        ? Number.MAX_SAFE_INTEGER
+                        : Number(a.display_order);
+                const orderB =
+                    b?.display_order === null || b?.display_order === undefined
+                        ? Number.MAX_SAFE_INTEGER
+                        : Number(b.display_order);
+                return orderA - orderB;
+            });
+
+            if (
+                resultRow &&
+                Object.prototype.hasOwnProperty.call(resultRow, 'collection_version') &&
+                resultRow.collection_version !== undefined
+            ) {
+                values.collection_version = resultRow.collection_version;
+                values.hasCollectionVersion = true;
+            } else {
+                values.hasCollectionVersion = false;
+            }
+            if (recoletaDateEnabled()) {
+                values.attendance_exam_id = resultRow?.attendance_exam_id;
+                values.collection_date = collectionDateFromResult(resultRow, null);
+            }
+            values.loadedResultId = resultRow?.id;
+            values.loadedResultStatus = resultRow?.status;
+            return values;
         } catch (error) {
             console.error('Erro ao carregar detalhes do resultado:', error);
             throw error;
@@ -786,5 +844,94 @@ export const laboratorioConferenciaService = {
             console.error('Erro ao cancelar exame:', error);
             throw error;
         }
+    },
+
+    /**
+     * Executa ação versionada no resultado (`CONFERIR`, `LIBERAR`, `REABRIR`) via `rpc_lab_result_action_versioned`.
+     * A versão esperada (p_expected_collection_version) deve vir explicitamente do resultado carregado
+     * (0 é válido; não usa fallback quando ausente e nunca consulta nova versão antes de gravar).
+     */
+    executarAcaoResultadoVersionada: async (resultIdOrParams, expectedCollectionVersion, action) => {
+        const isObjArg = resultIdOrParams !== null && typeof resultIdOrParams === 'object';
+
+        const resolvedResultId = isObjArg
+            ? (resultIdOrParams.p_result_id !== undefined
+                ? resultIdOrParams.p_result_id
+                : (resultIdOrParams.resultId !== undefined ? resultIdOrParams.resultId : resultIdOrParams.result_id))
+            : resultIdOrParams;
+
+        const resolvedExpectedVersion = isObjArg
+            ? (resultIdOrParams.p_expected_collection_version !== undefined
+                ? resultIdOrParams.p_expected_collection_version
+                : (resultIdOrParams.expectedCollectionVersion !== undefined
+                    ? resultIdOrParams.expectedCollectionVersion
+                    : resultIdOrParams.expected_collection_version))
+            : expectedCollectionVersion;
+
+        const rawAction = isObjArg
+            ? (resultIdOrParams.p_action !== undefined ? resultIdOrParams.p_action : resultIdOrParams.action)
+            : action;
+
+        const resolvedAction =
+            typeof rawAction === 'string' ? rawAction.trim().toUpperCase() : (rawAction ?? null);
+
+        const { data, error } = await supabase.rpc('rpc_lab_result_action_versioned', {
+            p_result_id: resolvedResultId ?? null,
+            p_expected_collection_version:
+                resolvedExpectedVersion === undefined ? null : resolvedExpectedVersion,
+            p_action: resolvedAction
+        });
+
+        if (error) {
+            console.error('[laboratorioConferenciaService] Erro em rpc_lab_result_action_versioned:', error);
+            throw error;
+        }
+
+        return data;
+    },
+
+    conferirResultadoVersionado: async (resultIdOrParams, expectedCollectionVersion) => {
+        if (resultIdOrParams !== null && typeof resultIdOrParams === 'object') {
+            return laboratorioConferenciaService.executarAcaoResultadoVersionada({
+                ...resultIdOrParams,
+                p_action: LAB_CONFERENCIA_VERSIONED_ACTIONS.CONFERIR,
+                action: LAB_CONFERENCIA_VERSIONED_ACTIONS.CONFERIR
+            });
+        }
+        return laboratorioConferenciaService.executarAcaoResultadoVersionada(
+            resultIdOrParams,
+            expectedCollectionVersion,
+            LAB_CONFERENCIA_VERSIONED_ACTIONS.CONFERIR
+        );
+    },
+
+    liberarResultadoVersionado: async (resultIdOrParams, expectedCollectionVersion) => {
+        if (resultIdOrParams !== null && typeof resultIdOrParams === 'object') {
+            return laboratorioConferenciaService.executarAcaoResultadoVersionada({
+                ...resultIdOrParams,
+                p_action: LAB_CONFERENCIA_VERSIONED_ACTIONS.LIBERAR,
+                action: LAB_CONFERENCIA_VERSIONED_ACTIONS.LIBERAR
+            });
+        }
+        return laboratorioConferenciaService.executarAcaoResultadoVersionada(
+            resultIdOrParams,
+            expectedCollectionVersion,
+            LAB_CONFERENCIA_VERSIONED_ACTIONS.LIBERAR
+        );
+    },
+
+    reabrirResultadoVersionado: async (resultIdOrParams, expectedCollectionVersion) => {
+        if (resultIdOrParams !== null && typeof resultIdOrParams === 'object') {
+            return laboratorioConferenciaService.executarAcaoResultadoVersionada({
+                ...resultIdOrParams,
+                p_action: LAB_CONFERENCIA_VERSIONED_ACTIONS.REABRIR,
+                action: LAB_CONFERENCIA_VERSIONED_ACTIONS.REABRIR
+            });
+        }
+        return laboratorioConferenciaService.executarAcaoResultadoVersionada(
+            resultIdOrParams,
+            expectedCollectionVersion,
+            LAB_CONFERENCIA_VERSIONED_ACTIONS.REABRIR
+        );
     }
 };

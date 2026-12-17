@@ -134,6 +134,12 @@ class LaboratorioGerenciarExamesService {
                     patient_id,
                     exam_id,
                     status,
+                    collection_version,
+                    responsible_name,
+                    responsible_crbm,
+                    responsible_signature_path,
+                    last_printed_at,
+                    last_downloaded_at,
                     general_observation,
                     typed_by,
                     typed_at,
@@ -246,7 +252,7 @@ class LaboratorioGerenciarExamesService {
     // Múltiplos vínculos ativos para o mesmo attendance_exam_id são
     // detectados como inconsistência — o banco possui proteção contra isso.
     // ─────────────────────────────────────────────────────────────────────────
-    async _buscarVinculoMapas(attendanceExamIds, tenantId) {
+    async _buscarVinculoMapas(attendanceExamIds, tenantId, resultadosByAEId) {
         if (!attendanceExamIds || attendanceExamIds.length === 0) return {};
 
         const allItems = [];
@@ -254,7 +260,8 @@ class LaboratorioGerenciarExamesService {
         for (const chunk of chunked(attendanceExamIds, CHUNK_SIZE)) {
             const { data, error } = await supabase
                 .from('lab_map_batch_items')
-                .select('attendance_exam_id, batch_id, released_at')
+                .select('attendance_exam_id, batch_id, released_at, collection_version')
+                .eq('tenant_id', tenantId)
                 .in('attendance_exam_id', chunk)
                 .is('released_at', null);
 
@@ -292,6 +299,9 @@ class LaboratorioGerenciarExamesService {
         for (const item of allItems) {
             const aeId = item.attendance_exam_id;
             const batch = batchesMap[item.batch_id];
+            // Mapas de tentativas anteriores são históricos, não vínculos da amostra atual.
+            const version = resultadosByAEId[aeId]?.collection_version;
+            if (Number.isInteger(version) && item.collection_version !== version) continue;
 
             // Lote cancelado ou não encontrado: não constitui vínculo ativo
             if (!batch || batch.status === 'CANCELED') continue;
@@ -399,6 +409,16 @@ class LaboratorioGerenciarExamesService {
             sectorCode: setor?.code || null,
             sectorName: setor?.name || null,
             resultStatus,
+            collectionVersion: resultado?.collection_version,
+            // A RPC continua sendo a autoridade sobre elegibilidade e histórico.
+            canRequestRecoleta: Number.isInteger(resultado?.collection_version) && resultado.collection_version >= 0 &&
+                requestStatus === 'SOLICITADO' && ['PENDENTE', 'DIGITADO'].includes(resultStatus) &&
+                !multipleActiveBatches && mapStatus !== MAP_STATUS.MAPA_PENDENTE && parameterCount > 0 &&
+                ![resultado.checked_by, resultado.checked_at, resultado.released_by, resultado.released_at,
+                    resultado.responsible_name, resultado.responsible_crbm, resultado.responsible_signature_path,
+                    resultado.last_printed_at, resultado.last_downloaded_at, resultado.cancelled_by, resultado.cancelled_at]
+                    .some(value => value != null) &&
+                !historicoEntries.some(h => ['LIBERADO', 'RETIFICADO'].includes(h.previous_status) || ['LIBERADO', 'RETIFICADO'].includes(h.new_status)),
             generalObservation: resultado?.general_observation || null,
             typedBy: resultado?.typed_by || null,
             typedAt: resultado?.typed_at || null,
@@ -448,8 +468,9 @@ class LaboratorioGerenciarExamesService {
 
         if (ehCancelamentoConsistente) {
             // canRestore = true somente quando não há mapa pendente
-            const podeRestaurar = mapStatus !== MAP_STATUS.MAPA_PENDENTE;
-            const restoreBlockedReason = podeRestaurar ? null : 'Exame em mapa pendente.';
+            const podeRestaurar = resultado?.collection_version === 0 && mapStatus !== MAP_STATUS.MAPA_PENDENTE;
+            const restoreBlockedReason = podeRestaurar ? null : resultado?.collection_version !== 0
+                ? 'Exame com recoleta: restauração legada indisponível.' : 'Exame em mapa pendente.';
 
             return {
                 tipo: 'cancelado',
@@ -516,6 +537,7 @@ class LaboratorioGerenciarExamesService {
         const podeSerCancelado = (
             requestStatus === 'SOLICITADO' &&
             resultStatus === 'PENDENTE' &&
+            resultado?.collection_version === 0 &&
             filledValueCount === 0 &&
             (!resultado?.general_observation || String(resultado.general_observation).trim() === '') &&
             !resultado?.typed_by &&
@@ -525,6 +547,8 @@ class LaboratorioGerenciarExamesService {
 
         const cancelBlockedReason = podeSerCancelado
             ? null
+            : resultStatus === 'AGUARDANDO_RECOLETA' ? 'Aguardando recoleta.'
+            : resultado?.collection_version !== 0 ? 'Exame com recoleta: cancelamento legado indisponível.'
             : resolveCancelBlockedReason({
                 requestStatus,
                 resultStatus,
@@ -580,7 +604,7 @@ class LaboratorioGerenciarExamesService {
 
         const valoresByResultId = await this._buscarValores(resultIds);
         const { examesMap, setoresMap } = await this._buscarExamesESetores(examIds, tenantId);
-        const mapaByAEId = await this._buscarVinculoMapas(attendanceExamIds, tenantId);
+        const mapaByAEId = await this._buscarVinculoMapas(attendanceExamIds, tenantId, resultadosByAEId);
         const historicoByResultId = await this._buscarHistorico(resultIds);
 
         const activeExams = [];

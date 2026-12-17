@@ -14,12 +14,15 @@ import {
 } from 'lucide-react';
 import { laboratorioDashboardService } from '../../services/laboratorioDashboard.service';
 import './LaboratorioDashboard.css';
+import { useAuth } from '../../context/AuthContext';
+
+const RECOLETA_ENABLED = import.meta.env.VITE_LAB_RECOLETA_ENABLED === 'true';
 
 const SECTOR_COLORS = [
     '#0ea5e9', '#8b5cf6', '#10b981', '#f59e0b', '#ec4899', '#64748b', '#3b82f6', '#ef4444'
 ];
 
-const LaboratorioDashboard = () => {
+const LaboratorioDashboardContent = ({ tenantId = null }) => {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(false);
     const [data, setData] = useState({
@@ -46,7 +49,7 @@ const LaboratorioDashboard = () => {
         try {
             setLoading(true);
             setError(false);
-            const res = await laboratorioDashboardService.fetchLaboratorioDashboardData();
+            const res = await laboratorioDashboardService.fetchLaboratorioDashboardData(tenantId);
             setData(res);
         } catch (err) {
             console.error(err);
@@ -105,7 +108,7 @@ const LaboratorioDashboard = () => {
         { 
             label: 'Tempo médio até coleta', 
             val: indicadoresOperacionais?.tempoMedioColetaFormatted || '—', 
-            subtitle: 'Atendimentos de hoje',
+            subtitle: RECOLETA_ENABLED ? 'Primeira coleta dos atendimentos de hoje' : 'Atendimentos de hoje',
             icon: Clock, 
             color: '#0ea5e9' 
         },
@@ -131,6 +134,13 @@ const LaboratorioDashboard = () => {
             color: '#8b5cf6' 
         },
     ];
+
+    if (RECOLETA_ENABLED) {
+        indicadoresOp.push(
+            { label: 'Recoletas pendentes', val: indicadoresOperacionais?.recoletasPendentes ?? '—', subtitle: indicadoresOperacionais?.recoletasPendentes == null ? 'Indicador indisponível' : 'Todas as datas', icon: RefreshCw, color: '#d97706' },
+            { label: 'Recoletas realizadas hoje', val: indicadoresOperacionais?.recoletasRealizadasHoje ?? '—', subtitle: indicadoresOperacionais?.recoletasRealizadasHoje == null ? 'Indicador indisponível' : 'Tentativas coletadas hoje', icon: CheckCircle2, color: '#059669' }
+        );
+    }
 
     return (
         <div className="lab-dashboard-container">
@@ -308,7 +318,7 @@ const LaboratorioDashboard = () => {
                             </h3>
                         </div>
                     </div>
-                    <div className="lab-indicadores-grid">
+                    <div className={`lab-indicadores-grid${RECOLETA_ENABLED ? " lab-indicadores-grid-recoleta" : ""}`}>
                         {indicadoresOp.map((ind, idx) => {
                             const Icon = ind.icon;
                             return (
@@ -331,6 +341,17 @@ const LaboratorioDashboard = () => {
 
         </div>
     );
+};
+
+// Com a flag ativa, os indicadores pertencem necessariamente ao tenant da sessão.
+// A chave remonta a tela ao trocar o tenant, evitando reaproveitar dados antigos.
+const LaboratorioDashboard = () => {
+    const { tenantLink, loading: authLoading } = useAuth();
+    if (!RECOLETA_ENABLED) return <LaboratorioDashboardContent />;
+    if (authLoading) return <div className="lab-dashboard-container">Carregando indicadores...</div>;
+    const tenantId = tenantLink?.tenant_id;
+    if (!tenantId) return <div className="lab-dashboard-container">Não foi possível identificar a unidade ativa.</div>;
+    return <LaboratorioDashboardContent key={tenantId} tenantId={tenantId} />;
 };
 
 export default LaboratorioDashboard;

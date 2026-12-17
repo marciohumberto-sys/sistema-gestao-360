@@ -1,3 +1,4 @@
+import { recoletaDateEnabled, coletaRelation, collectionDateFromResult, matchesCollectionDate } from './laboratorioColetaData';
 import { supabase } from '../../lib/supabase';
 import {
     CITOLOGIA_EXAM_CODE,
@@ -11,6 +12,113 @@ import {
 } from '../../utils/laboratorioHelpers';
 
 const OPERATIONAL_PROTOCOL_REGEX = /^(?:LAB-)?\d{4}-\d+$/i;
+
+export const LAB_RESULT_VERSIONED_ACTIONS = Object.freeze({
+    CONFERIR: 'CONFERIR',
+    LIBERAR: 'LIBERAR',
+    REABRIR: 'REABRIR'
+});
+
+function hasOwnCollectionVersion(row) {
+    return (
+        Boolean(row) &&
+        typeof row === 'object' &&
+        Object.prototype.hasOwnProperty.call(row, 'collection_version') &&
+        row.collection_version !== undefined
+    );
+}
+
+function normalizeValueItemForVersionedSave(v) {
+    if (!v || typeof v !== 'object') return null;
+
+    const isPCR = v._isPCRExam === true;
+    const hasNumericOperator =
+        v._hasNumericOperator === true ||
+        v._saveNumericAsText === true ||
+        (
+            v.result_type === 'NUMERICO' &&
+            (v.value_numeric === null || v.value_numeric === undefined) &&
+            typeof v.value_text === 'string' &&
+            v.value_text.trim() !== ''
+        );
+
+    let value_numeric = null;
+    let value_text = null;
+
+    if (v.result_type === 'NUMERICO' && !isPCR && !hasNumericOperator) {
+        if (v.value_numeric !== '' && v.value_numeric !== null && v.value_numeric !== undefined) {
+            const parsed =
+                typeof v.value_numeric === 'number'
+                    ? v.value_numeric
+                    : parseFloat(String(v.value_numeric).replace(',', '.'));
+            value_numeric = Number.isNaN(parsed) ? null : parsed;
+        } else {
+            value_numeric = null;
+        }
+        value_text = null;
+    } else {
+        value_text = v.value_text !== undefined ? v.value_text : null;
+        value_numeric = null;
+    }
+
+    const normalized = {
+        value_id: v.value_id || null,
+        parameter_id: v.parameter_id || null,
+        exam_id: v.exam_id || null,
+        display_order: v.display_order !== undefined ? v.display_order : null,
+        parameter_code: v.parameter_code || v.code || null,
+        parameter_name: v.parameter_name || v.name || null,
+        result_type: v.result_type || null,
+        unit: v.unit !== undefined ? v.unit : null,
+        min_value: v.min_value !== undefined ? v.min_value : null,
+        max_value: v.max_value !== undefined ? v.max_value : null,
+        value_numeric,
+        value_text,
+        observation: v.observation !== undefined ? v.observation : null
+    };
+
+    if (v.reference_text !== undefined) {
+        normalized.reference_text = v.reference_text;
+    }
+
+    return normalized;
+}
+
+function buildVersionedSaveOptions(generalObservation = undefined, analyzerOptions = {}) {
+    const optsObj = analyzerOptions && typeof analyzerOptions === 'object' ? analyzerOptions : {};
+    const options = {};
+
+    const resolvedGeneralObs =
+        generalObservation !== undefined
+            ? generalObservation
+            : optsObj.general_observation;
+
+    if (resolvedGeneralObs !== undefined) {
+        options.general_observation = resolvedGeneralObs;
+    }
+
+    const rawSelectedAnalyzer =
+        typeof analyzerOptions === 'string'
+            ? analyzerOptions
+            : (optsObj.selected_analyzer !== undefined
+                ? optsObj.selected_analyzer
+                : optsObj.selectedAnalyzer);
+
+    if (rawSelectedAnalyzer !== undefined) {
+        options.selected_analyzer = rawSelectedAnalyzer || null;
+    }
+
+    const rawIsAnalyzerChanged =
+        optsObj.is_analyzer_changed !== undefined
+            ? optsObj.is_analyzer_changed
+            : optsObj.isAnalyzerChanged;
+
+    if (rawIsAnalyzerChanged !== undefined) {
+        options.is_analyzer_changed = Boolean(rawIsAnalyzerChanged);
+    }
+
+    return options;
+}
 
 export function compareProtocolsNumericDesc(protocolA, protocolB, idA = '', idB = '') {
     const strA = protocolA === null || protocolA === undefined ? '' : String(protocolA).trim();
@@ -275,6 +383,7 @@ class LaboratorioResultadosService {
                 ? dataFinalNormalizada
                 : (dataInicialNormalizada || null);
 
+            const useCollectionDates = recoletaDateEnabled() && Boolean(effectiveDateFrom || effectiveDateTo);
             const CANDIDATE_CHUNK_SIZE = 30;
             const MAX_ITERATIONS = 12; // Segurança para escanear até ~360 candidatos por requisição se necessário
             let iteration = 0;
@@ -289,7 +398,7 @@ class LaboratorioResultadosService {
                 const to = from + CANDIDATE_CHUNK_SIZE - 1;
 
                 let candidates = [];
-                const { data: rpcBatch, error: errRpc } = await supabase.rpc('rpc_lab_list_attendances_by_protocol', {
+                const { data: rpcBatch, error: errRpc } = await supabase.rpc(useCollectionDates ? 'rpc_lab_list_attendances_recoleta' : 'rpc_lab_list_attendances_by_protocol', {
                     p_tenant_id: tenantId || null,
                     p_context: 'RESULTADOS',
                     p_category: activeCategory || null,
@@ -307,7 +416,7 @@ class LaboratorioResultadosService {
                 });
 
                 if (errRpc) {
-                    if (errRpc.code === 'PGRST202') {
+                    if (errRpc.code === 'PGRST202' && !useCollectionDates) {
                         console.warn('[LAB][RESULTADOS] RPC rpc_lab_list_attendances_by_protocol ausente no banco; aplicando fallback local.');
                         if (activeCategory && citologiaExamIds === null) {
                             citologiaExamIds = await this._resolveCitologiaExamIds(tenantId || null);
@@ -352,7 +461,9 @@ class LaboratorioResultadosService {
                 // Processa e classifica os candidatos deste lote respeitando a categoria e tenant
                 const processedCandidates = await this._processarLoteCandidatos(candidates, status, {
                     categoria: activeCategory,
-                    tenantId: tenantId || null
+                    tenantId: tenantId || null,
+                    dateFrom: useCollectionDates ? effectiveDateFrom : null,
+                    dateTo: useCollectionDates ? effectiveDateTo : null
                 });
 
                 // Itera candidato a candidato consumido para avançar o cursor com precisão
@@ -397,6 +508,9 @@ class LaboratorioResultadosService {
         if (!attendances || attendances.length === 0) return [];
         const activeCategory = this._normalizeCategory(options?.categoria);
         const tenantId = options?.tenantId || null;
+        const dateFrom = options?.dateFrom || null;
+        const dateTo = options?.dateTo || null;
+        const filterCollectionDate = recoletaDateEnabled() && Boolean(dateFrom || dateTo);
 
         const attendanceIds = attendances.map(a => a.id);
         const uniquePatientIds = [...new Set(attendances.map(a => a.patient_id).filter(Boolean))];
@@ -475,7 +589,7 @@ class LaboratorioResultadosService {
                     const pageTo = pageFrom + PAGE_SIZE - 1;
                     let resPageQuery = supabase
                         .from('lab_results')
-                        .select('id, attendance_id, attendance_exam_id, exam_id, status, cancelled_by, cancelled_at, cancellation_reason')
+                        .select('id, attendance_id, attendance_exam_id, exam_id, status, collection_version, cancelled_by, cancelled_at, cancellation_reason' + (filterCollectionDate ? ',' + coletaRelation : ''))
                         .in('attendance_id', chunk);
                     if (tenantId) {
                         resPageQuery = resPageQuery.eq('tenant_id', tenantId);
@@ -583,8 +697,11 @@ class LaboratorioResultadosService {
         // 6. Mapeamento e classificação dos atendimentos preservando índice 1-a-1 com `attendances`
         return attendances.map(att => {
             const paciente = pacientesMap[att.patient_id] || {};
-            const attSolicitacoes = filteredSolicitacoes.filter(s => s.attendance_id === att.id);
-            const attResults = filteredResults.filter(r => r.attendance_id === att.id);
+            const allAttSolicitacoes = filteredSolicitacoes.filter(s => s.attendance_id === att.id);
+            const allAttResults = filteredResults.filter(r => r.attendance_id === att.id);
+            const attSolicitacoes = allAttSolicitacoes.filter(s => !filterCollectionDate || matchesCollectionDate(resultadosByAEId[s.id], att.attendance_date, dateFrom, dateTo));
+            const attResults = allAttResults.filter(r => !filterCollectionDate || matchesCollectionDate(r, att.attendance_date, dateFrom, dateTo));
+            if (filterCollectionDate && (allAttSolicitacoes.length || allAttResults.length) && !attSolicitacoes.length && !attResults.length) return null;
 
             // Se há categoria ativa e não há nenhum exame compatível neste atendimento, descartar da aba
             if (activeCategory && attSolicitacoes.length === 0 && attResults.length === 0) {
@@ -597,6 +714,7 @@ class LaboratorioResultadosService {
             let liberados = 0;
             let cancelados = 0;
             let revisao = 0;
+            let aguardandoRecoleta = 0;
 
             const processedResultIds = new Set();
 
@@ -655,6 +773,7 @@ class LaboratorioResultadosService {
                 if (effectiveStatus === 'LIBERADO') liberados++;
                 else if (effectiveStatus === 'CONFERIDO') conferidos++;
                 else if (effectiveStatus === 'DIGITADO') digitados++;
+                else if (recoletaDateEnabled() && effectiveStatus === 'AGUARDANDO_RECOLETA') aguardandoRecoleta++;
                 else pendentes++;
             }
 
@@ -673,7 +792,9 @@ class LaboratorioResultadosService {
                 statusGeral = 'Cancelado';
             } else {
                 const activeCount = pendentes + digitados + conferidos + liberados;
-                if (activeCount === 0) {
+                if (aguardandoRecoleta > 0 && pendentes === 0 && digitados === 0 && conferidos === 0) {
+                    statusGeral = 'Aguardando recoleta';
+                } else if (activeCount === 0) {
                     statusGeral = cancelados > 0 ? 'Cancelado' : 'Em andamento';
                 } else if (liberados === activeCount) {
                     statusGeral = 'Liberados';
@@ -713,6 +834,7 @@ class LaboratorioResultadosService {
                 examesLiberados: liberados,
                 examesCancelados: cancelados,
                 examesRevisao: revisao,
+                ...(recoletaDateEnabled() ? { examesAguardandoRecoleta: aguardandoRecoleta } : {}),
                 statusGeral
             };
         });
@@ -753,7 +875,10 @@ class LaboratorioResultadosService {
 
         if (attendanceId) {
             let attQuery = supabase.from('lab_attendances').select('*').eq('id', attendanceId);
-            let resQuery = supabase.from('lab_results').select('*').eq('attendance_id', attendanceId);
+            let resQuery = supabase
+                .from('lab_results')
+                .select('*, lab_result_values(*)' + (recoletaDateEnabled() ? ',' + coletaRelation : ''))
+                .eq('attendance_id', attendanceId);
             if (tenantId) {
                 attQuery = attQuery.eq('tenant_id', tenantId);
                 resQuery = resQuery.eq('tenant_id', tenantId);
@@ -780,7 +905,10 @@ class LaboratorioResultadosService {
 
             effectiveTenantId = tenantId || attendances[0]?.tenant_id || null;
             const attendanceIds = attendances.map(a => a.id);
-            let resQuery = supabase.from('lab_results').select('*').in('attendance_id', attendanceIds);
+            let resQuery = supabase
+                .from('lab_results')
+                .select('*, lab_result_values(*)' + (recoletaDateEnabled() ? ',' + coletaRelation : ''))
+                .in('attendance_id', attendanceIds);
             if (effectiveTenantId) {
                 resQuery = resQuery.eq('tenant_id', effectiveTenantId);
             }
@@ -792,10 +920,10 @@ class LaboratorioResultadosService {
         }
 
         const patientIds = [...new Set(attendances.map(a => a.patient_id).filter(Boolean))];
-        const resultIds = results.map(r => r.id);
         const examIds = [...new Set(results.map(r => r.exam_id).filter(Boolean))];
 
-        // 2. Onda 2 em paralelo: pacientes, catálogo de exames, parâmetros, equipamentos, referências e valores preenchidos
+        // 2. Onda 2 em paralelo: pacientes, catálogo de exames, parâmetros, equipamentos e referências
+        //    (os valores de lab_result_values já vieram na mesma consulta relacional de lab_results acima)
         const patientsPromise = patientIds.length > 0
             ? (() => {
                 let q = supabase.from('lab_patients').select('*').in('id', patientIds);
@@ -828,28 +956,18 @@ class LaboratorioResultadosService {
             ? supabase.from('lab_exam_analyzer_references').select('*').in('exam_id', examIds).eq('is_active', true)
             : Promise.resolve({ data: [], error: null });
 
-        const valuesPromise = resultIds.length > 0
-            ? (() => {
-                let q = supabase.from('lab_result_values').select('*').in('result_id', resultIds);
-                if (effectiveTenantId) q = q.eq('tenant_id', effectiveTenantId);
-                return q;
-            })()
-            : Promise.resolve({ data: [], error: null });
-
         const [
             patientsResp,
             examsResp,
             paramsResp,
             analyzersResp,
-            analyzerRefsResp,
-            valuesResp
+            analyzerRefsResp
         ] = await Promise.all([
             patientsPromise,
             examsPromise,
             paramsPromise,
             analyzersPromise,
-            analyzerRefsPromise,
-            valuesPromise
+            analyzerRefsPromise
         ]);
 
         if (patientsResp.error) throw patientsResp.error;
@@ -857,24 +975,17 @@ class LaboratorioResultadosService {
         if (paramsResp.error) throw paramsResp.error;
         if (analyzersResp.error) throw analyzersResp.error;
         if (analyzerRefsResp.error) throw analyzerRefsResp.error;
-        if (valuesResp.error) throw valuesResp.error;
 
         const patients = patientsResp.data || [];
         const exams = examsResp.data || [];
         const parameters = paramsResp.data || [];
         const examAnalyzers = analyzersResp.data || [];
         const examAnalyzerRefs = analyzerRefsResp.data || [];
-        const values = valuesResp.data || [];
 
         // Montar estrutura agregada
         const pacientesMap = Object.fromEntries((patients || []).map(p => [p.id, p]));
         const examesMap = Object.fromEntries((exams || []).map(e => [e.id, e]));
         const parametrosMap = Object.fromEntries((parameters || []).map(p => [p.id, p]));
-        const valoresByResultId = values.reduce((acc, val) => {
-            if (!acc[val.result_id]) acc[val.result_id] = [];
-            acc[val.result_id].push(val);
-            return acc;
-        }, {});
 
         const combinedData = attendances.map(att => {
             const paciente = pacientesMap[att.patient_id] || {};
@@ -887,12 +998,13 @@ class LaboratorioResultadosService {
                     return matchesExamCategory(exame?.code, activeCategory);
                 })
                 .map(r => {
-                const exame = examesMap[r.exam_id] || {};
+                const { lab_result_values: embeddedResultValues, ...resultRow } = r;
+                const exame = examesMap[resultRow.exam_id] || {};
                 const defaultAnalyzer = exame.analyzer_name || null;
 
                 // Equipamentos alternativos ativos para este exame
                 const altAnalyzers = examAnalyzers
-                    .filter(ea => ea.exam_id === r.exam_id && ea.analyzer_name)
+                    .filter(ea => ea.exam_id === resultRow.exam_id && ea.analyzer_name)
                     .map(ea => ea.analyzer_name.trim());
 
                 // availableAnalyzers = equipamento padrão (se existir) + alternativos sem duplicidades
@@ -907,17 +1019,21 @@ class LaboratorioResultadosService {
                 });
 
                 // Referências alternativas do exame
-                const analyzerReferences = examAnalyzerRefs.filter(ref => ref.exam_id === r.exam_id);
+                const analyzerReferences = examAnalyzerRefs.filter(ref => ref.exam_id === resultRow.exam_id);
 
-                const savedAnalyzer = r.analyzer_name || null;
+                const savedAnalyzer = resultRow.analyzer_name || null;
                 const selectedAnalyzer = savedAnalyzer || defaultAnalyzer || null;
 
                 // Juntar os valores preenchidos com a estrutura do parâmetro base
-                let exameParams = parameters.filter(p => p.exam_id === r.exam_id);
+                let exameParams = parameters.filter(p => p.exam_id === resultRow.exam_id);
                 // Ordenar por display_order (garantindo que se mantenha a ordem estrutural)
                 exameParams.sort((a, b) => (a.display_order || 0) - (b.display_order || 0));
 
-                const resultValores = valoresByResultId[r.id] || [];
+                const resultValores = Array.isArray(embeddedResultValues)
+                    ? embeddedResultValues.filter(
+                        v => !effectiveTenantId || !v.tenant_id || v.tenant_id === effectiveTenantId
+                    )
+                    : [];
                 const resultValoresMap = Object.fromEntries(resultValores.map(v => [v.parameter_id, v]));
 
                 const structuredValues = exameParams.map(param => {
@@ -931,7 +1047,7 @@ class LaboratorioResultadosService {
                     return {
                         ...param, // name, result_type, display_order, etc
                         value_id: savedValue.id || null,
-                        result_id: r.id,
+                        result_id: resultRow.id,
                         parameter_id: param.id,
                         value_numeric: savedValue.value_numeric ?? null,
                         value_text: savedValue.value_text || '',
@@ -940,8 +1056,9 @@ class LaboratorioResultadosService {
                         catalog_reference_text: param.reference_text
                     };
                 });
-                return {
-                    ...r,
+                const resultEntry = {
+                    ...resultRow,
+                    ...(recoletaDateEnabled() ? { collection_date: collectionDateFromResult(resultRow, att.attendance_date) } : {}),
                     exameNome: exame.name || exame.code,
                     exameCodigo: exame.code,
                     exameSetor: exame.lab_exam_sectors?.name || 'OUTROS',
@@ -954,6 +1071,12 @@ class LaboratorioResultadosService {
                     analyzerReferences,
                     structuredValues
                 };
+                if (hasOwnCollectionVersion(resultRow)) {
+                    resultEntry.collection_version = resultRow.collection_version;
+                } else {
+                    delete resultEntry.collection_version;
+                }
+                return resultEntry;
             });
 
             attendanceResults.sort((a, b) => a.examePrintOrder - b.examePrintOrder);
@@ -1190,6 +1313,128 @@ class LaboratorioResultadosService {
         }
 
         return Array.isArray(data) ? data[0] : data;
+    }
+
+    /**
+     * Gravação versionada de resultados via RPC `rpc_lab_save_result_versioned`.
+     * A versão esperada (p_expected_collection_version) deve vir explicitamente do resultado carregado
+     * (0 é válido; não usa fallback quando ausente e nunca consulta nova versão antes de salvar).
+     */
+    async salvarResultadosVersionado(
+        resultIdOrParams,
+        expectedCollectionVersion,
+        updatedValues,
+        generalObservation = undefined,
+        analyzerOptions = {}
+    ) {
+        const isObjArg = resultIdOrParams !== null && typeof resultIdOrParams === 'object';
+
+        const resolvedResultId = isObjArg
+            ? (resultIdOrParams.p_result_id !== undefined
+                ? resultIdOrParams.p_result_id
+                : (resultIdOrParams.resultId !== undefined ? resultIdOrParams.resultId : resultIdOrParams.result_id))
+            : resultIdOrParams;
+
+        const resolvedExpectedVersion = isObjArg
+            ? (resultIdOrParams.p_expected_collection_version !== undefined
+                ? resultIdOrParams.p_expected_collection_version
+                : (resultIdOrParams.expectedCollectionVersion !== undefined
+                    ? resultIdOrParams.expectedCollectionVersion
+                    : resultIdOrParams.expected_collection_version))
+            : expectedCollectionVersion;
+
+        const rawValues = isObjArg
+            ? (resultIdOrParams.p_values !== undefined ? resultIdOrParams.p_values : resultIdOrParams.values)
+            : updatedValues;
+
+        const normalizedValues = Array.isArray(rawValues)
+            ? rawValues.map(normalizeValueItemForVersionedSave).filter(Boolean)
+            : [];
+
+        const normalizedOptions = isObjArg
+            ? buildVersionedSaveOptions(
+                resultIdOrParams.general_observation !== undefined
+                    ? resultIdOrParams.general_observation
+                    : resultIdOrParams.generalObservation,
+                resultIdOrParams.p_options !== undefined
+                    ? resultIdOrParams.p_options
+                    : (resultIdOrParams.options !== undefined ? resultIdOrParams.options : resultIdOrParams)
+            )
+            : buildVersionedSaveOptions(generalObservation, analyzerOptions);
+
+        const { data, error } = await supabase.rpc('rpc_lab_save_result_versioned', {
+            p_result_id: resolvedResultId ?? null,
+            p_expected_collection_version:
+                resolvedExpectedVersion === undefined ? null : resolvedExpectedVersion,
+            p_values: normalizedValues,
+            p_options: normalizedOptions
+        });
+
+        if (error) {
+            console.error('[LaboratorioResultadosService] Erro em rpc_lab_save_result_versioned:', error);
+            throw error;
+        }
+
+        return data;
+    }
+
+    /**
+     * Executa ação versionada no resultado (`CONFERIR`, `LIBERAR`, `REABRIR`) via `rpc_lab_result_action_versioned`.
+     * A versão esperada (p_expected_collection_version) deve vir explicitamente do resultado carregado
+     * (0 é válido; não usa fallback quando ausente e nunca consulta nova versão antes de gravar).
+     */
+    async executarAcaoResultadoVersionada(resultIdOrParams, expectedCollectionVersion, action) {
+        const isObjArg = resultIdOrParams !== null && typeof resultIdOrParams === 'object';
+
+        const resolvedResultId = isObjArg
+            ? (resultIdOrParams.p_result_id !== undefined
+                ? resultIdOrParams.p_result_id
+                : (resultIdOrParams.resultId !== undefined ? resultIdOrParams.resultId : resultIdOrParams.result_id))
+            : resultIdOrParams;
+
+        const resolvedExpectedVersion = isObjArg
+            ? (resultIdOrParams.p_expected_collection_version !== undefined
+                ? resultIdOrParams.p_expected_collection_version
+                : (resultIdOrParams.expectedCollectionVersion !== undefined
+                    ? resultIdOrParams.expectedCollectionVersion
+                    : resultIdOrParams.expected_collection_version))
+            : expectedCollectionVersion;
+
+        const rawAction = isObjArg
+            ? (resultIdOrParams.p_action !== undefined ? resultIdOrParams.p_action : resultIdOrParams.action)
+            : action;
+
+        const resolvedAction =
+            typeof rawAction === 'string' ? rawAction.trim().toUpperCase() : (rawAction ?? null);
+
+        const { data, error } = await supabase.rpc('rpc_lab_result_action_versioned', {
+            p_result_id: resolvedResultId ?? null,
+            p_expected_collection_version:
+                resolvedExpectedVersion === undefined ? null : resolvedExpectedVersion,
+            p_action: resolvedAction
+        });
+
+        if (error) {
+            console.error('[LaboratorioResultadosService] Erro em rpc_lab_result_action_versioned:', error);
+            throw error;
+        }
+
+        return data;
+    }
+
+    async reabrirResultadoParaCorrecaoVersionado(resultIdOrParams, expectedCollectionVersion) {
+        if (resultIdOrParams !== null && typeof resultIdOrParams === 'object') {
+            return this.executarAcaoResultadoVersionada({
+                ...resultIdOrParams,
+                p_action: LAB_RESULT_VERSIONED_ACTIONS.REABRIR,
+                action: LAB_RESULT_VERSIONED_ACTIONS.REABRIR
+            });
+        }
+        return this.executarAcaoResultadoVersionada(
+            resultIdOrParams,
+            expectedCollectionVersion,
+            LAB_RESULT_VERSIONED_ACTIONS.REABRIR
+        );
     }
 
     async getVizinhoAttendance(currentAttendanceId, direction, options = {}) {

@@ -1,12 +1,14 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Search, UserPlus, Activity, Loader2, AlertCircle, CheckCircle2, Edit2, Printer } from 'lucide-react';
+import { Search, UserPlus, Activity, Loader2, AlertCircle, CheckCircle2, Edit2, Printer, RotateCcw } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { gerarEImprimirProtocolo, formatProtocolDisplay } from '../../utils/laboratorioHelpers';
 import { laboratorioAtendimentoService } from '../../services/api/laboratorioAtendimento.service';
 import { laboratorioPacientesService } from '../../services/api/laboratorioPacientes.service';
+import { laboratorioRecoletasService } from '../../services/api/laboratorioRecoletas.service';
 import { useAuth } from '../../context/AuthContext';
 import LaboratorioOperacionalModal from '../../components/laboratorio/LaboratorioOperacionalModal';
 import PacienteFormModal from '../../components/laboratorio/PacienteFormModal';
+import GerenciarRecoletas, { isRecoletaManagementEnabled } from '../../components/laboratorio/GerenciarRecoletas';
 import './LaboratorioAtendimento.css';
 
 const calculateAge = (birthDateStr) => {
@@ -158,8 +160,31 @@ const ReprintAttendanceButton = ({ paciente }) => {
 };
 
 const LaboratorioAtendimento = () => {
-    const { tenantLink, isSuperAdmin } = useAuth();
+    const { tenantLink, isSuperAdmin, loading: authLoading } = useAuth();
     const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
+    const normalizedRole = isSuperAdmin
+        ? 'SUPERADMIN'
+        : String(tenantLink?.role || tenantLink?.profile || 'VISUALIZADOR').trim().toUpperCase();
+    const activeTenantId = tenantLink?.tenant_id || null;
+    const recoletaFeatureEnabled = isRecoletaManagementEnabled();
+    const [activeSection, setActiveSection] = useState('ATENDIMENTO');
+    const [recoletaNotice, setRecoletaNotice] = useState(null);
+    const [recoletaPatientFilter, setRecoletaPatientFilter] = useState(null);
+    const recoletaRequestRef = useRef(0);
+    const recoletaScope = `${activeTenantId || ''}:${normalizedRole}:${Boolean(authLoading)}:${recoletaFeatureEnabled}`;
+    const recoletaScopeRef = useRef(recoletaScope);
+    recoletaScopeRef.current = recoletaScope;
+
+    useEffect(() => {
+        setRecoletaNotice(null);
+        setRecoletaPatientFilter(null);
+        return () => { recoletaRequestRef.current += 1; };
+    }, [recoletaScope]);
+
+    const clearRecoletaNotice = () => {
+        recoletaRequestRef.current += 1;
+        setRecoletaNotice(null);
+    };
 
     // --- ESTADOS DE BUSCA E LISTAGEM ---
     const [searchTerm, setSearchTerm] = useState('');
@@ -245,6 +270,7 @@ const LaboratorioAtendimento = () => {
 
     const handleSearchTermChange = (e) => {
         const newValue = e.target.value;
+        clearRecoletaNotice();
         setSearchTerm(newValue);
         setSuccessMessage(null);
         setSuccessProtocol(null);
@@ -278,13 +304,15 @@ const LaboratorioAtendimento = () => {
     };
 
     const handleOpenModalForNewPatient = () => {
+        clearRecoletaNotice();
         setSelectedPatientForModal(null);
         setSuccessMessage(null);
         setSuccessProtocol(null);
         setIsOperacionalModalOpen(true);
     };
 
-    const handleSelectPatientForModal = (paciente) => {
+    const openPatientAttendance = (paciente) => {
+        clearRecoletaNotice();
         if (paciente.is_active === false) {
             setSearchError('Este paciente está inativo e não pode receber novo atendimento.');
             return;
@@ -293,6 +321,54 @@ const LaboratorioAtendimento = () => {
         setSuccessMessage(null);
         setSuccessProtocol(null);
         setIsOperacionalModalOpen(true);
+    };
+
+    const handleSelectPatientForModal = async (paciente) => {
+        if (!recoletaFeatureEnabled || paciente.is_active === false) {
+            openPatientAttendance(paciente);
+            return;
+        }
+        if (authLoading || !activeTenantId || !paciente.id) {
+            setSearchError('Não foi possível identificar o contexto do paciente. Atualize a tela.');
+            return;
+        }
+        const requestId = ++recoletaRequestRef.current;
+        const scope = recoletaScope;
+        const isCurrent = () => requestId === recoletaRequestRef.current && recoletaScopeRef.current === scope;
+        setSearchError(null);
+        setSuccessMessage(null);
+        setSuccessProtocol(null);
+        setRecoletaNotice({ patientId: paciente.id, scope, state: 'loading' });
+        try {
+            const data = await laboratorioRecoletasService.listarRecoletas({
+                p_tenant_id: activeTenantId,
+                p_status: 'PENDENTE',
+                p_patient_id: paciente.id,
+                p_attendance_exam_id: null,
+                p_offset: 0,
+                p_limit: 1
+            });
+            if (!isCurrent()) return;
+            if (!Array.isArray(data?.items) || data.items.length > 1 ||
+                data.items.some(item => item?.patient_id !== paciente.id || item?.status !== 'PENDENTE')) {
+                throw new Error('Retorno inesperado da consulta de recoletas.');
+            }
+            if (data.items.length === 0) {
+                openPatientAttendance(paciente);
+            } else {
+                setRecoletaNotice({ patientId: paciente.id, scope, state: 'pending' });
+            }
+        } catch {
+            if (isCurrent()) {
+                setRecoletaNotice({ patientId: paciente.id, scope, state: 'error' });
+            }
+        }
+    };
+
+    const openPatientRecoletas = (paciente) => {
+        clearRecoletaNotice();
+        setRecoletaPatientFilter({ id: paciente.id, name: paciente.name || paciente.full_name || 'Paciente', scope: recoletaScope });
+        setActiveSection('RECOLETAS');
     };
 
     const handleCloseOperacionalModal = () => {
@@ -321,6 +397,7 @@ const LaboratorioAtendimento = () => {
 
     const handleOpenEditModal = (e, patientId) => {
         e.stopPropagation();
+        clearRecoletaNotice();
         setEditingPatientId(patientId);
         setIsPacienteEditModalOpen(true);
     };
@@ -402,6 +479,34 @@ const LaboratorioAtendimento = () => {
                                     <span>Sexo: <strong style={{ color: '#334155', fontWeight: 500 }}>{paciente.gender || paciente.sex || '---'}</strong></span>
                                     <span>CPF: <strong style={{ color: '#334155', fontWeight: 500 }}>{formatCpf(paciente.cpf)}</strong></span>
                                 </div>
+                                {recoletaFeatureEnabled && recoletaNotice?.patientId === paciente.id && recoletaNotice.scope === recoletaScope && (
+                                    <div role="status" style={{ marginTop: '0.75rem', padding: '0.65rem 0.8rem', border: '1px solid #fde68a', borderRadius: '6px', background: '#fffbeb', color: '#92400e', fontSize: '0.88rem' }}>
+                                        {recoletaNotice.state === 'loading' ? (
+                                            <span>Verificando recoletas pendentes...</span>
+                                        ) : (
+                                            <>
+                                                <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                                                    <AlertCircle size={17} />
+                                                    <strong>{recoletaNotice.state === 'pending' ? 'Paciente com recoleta pendente' : 'Não foi possível verificar as recoletas'}</strong>
+                                                </div>
+                                                <p style={{ margin: '0.35rem 0 0.65rem' }}>
+                                                    {recoletaNotice.state === 'pending'
+                                                        ? 'Se o paciente retornou para nova coleta, utilize o protocolo existente na aba Recoletas. Abra um novo atendimento somente se necessário.'
+                                                        : 'Tente consultar novamente antes de abrir um novo atendimento.'}
+                                                </p>
+                                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+                                                    {recoletaNotice.state === 'pending' ? (
+                                                        <button type="button" className="lab-btn lab-btn-primary" onClick={() => openPatientRecoletas(paciente)}><RotateCcw size={15} /> Ver recoletas</button>
+                                                    ) : (
+                                                        <button type="button" className="lab-btn lab-btn-primary" onClick={() => handleSelectPatientForModal(paciente)}>Tentar novamente</button>
+                                                    )}
+                                                    <button type="button" className="lab-btn" onClick={() => openPatientAttendance(paciente)}>{role === 'VISUALIZADOR' ? 'Continuar visualização' : 'Continuar atendimento'}</button>
+                                                    <button type="button" className="lab-btn" onClick={clearRecoletaNotice}>Fechar aviso</button>
+                                                </div>
+                                            </>
+                                        )}
+                                    </div>
+                                )}
                             </div>
                             <div style={{ marginLeft: '1rem', flexShrink: 0, display: 'flex', gap: '0.5rem', flexWrap: 'wrap', justifyContent: 'flex-end', alignItems: 'center' }}>
                                 {role !== 'VISUALIZADOR' && (
@@ -434,7 +539,7 @@ const LaboratorioAtendimento = () => {
                                 <button
                                     className="lab-btn lab-btn-primary"
                                     style={{ whiteSpace: 'nowrap', minWidth: '110px', justifyContent: 'center', height: '36px', padding: '0 1rem' }}
-                                    disabled={paciente.is_active === false}
+                                    disabled={paciente.is_active === false || (recoletaFeatureEnabled && (authLoading || (recoletaNotice?.scope === recoletaScope && recoletaNotice?.patientId === paciente.id && recoletaNotice?.state === 'loading')))}
                                     onClick={() => handleSelectPatientForModal(paciente)}
                                 >
                                     <Activity size={16} /> {role === 'VISUALIZADOR' ? 'Visualizar' : 'Atender'}
@@ -447,15 +552,21 @@ const LaboratorioAtendimento = () => {
         </div>
     );
 
+    const isRecoletasView = recoletaFeatureEnabled && activeSection === 'RECOLETAS';
+
     return (
         <div className="lab-atend-container" style={{ margin: '0 auto', padding: '2rem 32px', width: '100%', maxWidth: 'none' }}>
-            <header className="lab-atend-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '1.5rem', borderBottom: '1px solid #e2e8f0', paddingBottom: '1rem' }}>
+            <header className="lab-atend-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: recoletaFeatureEnabled ? '1rem' : '1.5rem', borderBottom: '1px solid #e2e8f0', paddingBottom: '1rem' }}>
                 <div>
                     <h1 className="lab-title">Atendimento / Coleta</h1>
-                    <p className="lab-subtitle">Busque ou cadastre um paciente para iniciar</p>
+                    <p className="lab-subtitle">
+                        {isRecoletasView
+                            ? 'Acompanhamento e gestão das solicitações de recoleta de exames'
+                            : 'Busque ou cadastre um paciente para iniciar'}
+                    </p>
                 </div>
                 <div className="lab-header-actions">
-                    {role !== 'VISUALIZADOR' && (
+                    {!isRecoletasView && role !== 'VISUALIZADOR' && (
                         <button className="lab-btn lab-btn-primary" onClick={handleOpenModalForNewPatient}>
                             <UserPlus size={16} /> Novo Paciente
                         </button>
@@ -463,90 +574,186 @@ const LaboratorioAtendimento = () => {
                 </div>
             </header>
 
-            <div className="lab-filters-card" style={{ boxShadow: '0 1px 3px rgba(0, 0, 0, 0.05)', marginBottom: '1.5rem' }}>
-                <div className="lab-filter-group" style={{ margin: 0 }}>
-                    <label style={{ fontSize: '1rem', fontWeight: 600, color: '#1e293b', marginBottom: '0.5rem' }}>Localizar Paciente</label>
-                    <div style={{ position: 'relative', width: '100%' }}>
-                        <Search size={18} className="lab-search-icon" style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: '#64748b' }} />
-                        <input 
-                            ref={searchRef}
-                            type="text" 
-                            placeholder="Digite o nome, código, CNS ou CPF..." 
-                            value={searchTerm}
-                            onChange={handleSearchTermChange}
-                            onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                    e.preventDefault();
-                                    // Enter não faz mais a busca manual, apenas previne submissões indevidas
-                                }
-                            }}
-                            style={{ width: '100%', padding: '0.85rem 2.5rem 0.85rem 2.5rem', fontSize: '1.05rem', border: '1px solid #cbd5e1', borderRadius: '6px', outline: 'none' }}
-                        />
-                        {isSearchingPatient && (
-                            <div style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#3b82f6', fontSize: '0.85rem', fontWeight: 500 }}>
-                                <span>Buscando...</span>
-                                <Loader2 size={16} className="spin" />
+            {recoletaFeatureEnabled && (
+                <div
+                    role="tablist"
+                    aria-label="Seções de Atendimento e Recoletas"
+                    style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '0.5rem',
+                        marginBottom: '1.25rem',
+                        borderBottom: '1px solid #e2e8f0'
+                    }}
+                >
+                    <button
+                        type="button"
+                        role="tab"
+                        aria-selected={!isRecoletasView}
+                        onClick={() => {
+                            clearRecoletaNotice();
+                            setRecoletaPatientFilter(null);
+                            setActiveSection('ATENDIMENTO');
+                            setTimeout(() => {
+                                if (searchRef.current) searchRef.current.focus();
+                            }, 20);
+                        }}
+                        style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.45rem',
+                            padding: '0.65rem 1.1rem',
+                            border: 'none',
+                            borderBottom: !isRecoletasView ? '2px solid #2563eb' : '2px solid transparent',
+                            background: 'transparent',
+                            color: !isRecoletasView ? '#1d4ed8' : '#64748b',
+                            fontWeight: !isRecoletasView ? 700 : 600,
+                            fontSize: '0.93rem',
+                            cursor: 'pointer',
+                            marginBottom: '-1px',
+                            transition: 'all 0.15s ease'
+                        }}
+                    >
+                        <Activity size={16} />
+                        Atendimento
+                    </button>
+
+                    <button
+                        type="button"
+                        role="tab"
+                        aria-selected={isRecoletasView}
+                        onClick={() => {
+                            clearRecoletaNotice();
+                            setRecoletaPatientFilter(null);
+                            setActiveSection('RECOLETAS');
+                        }}
+                        style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.45rem',
+                            padding: '0.65rem 1.1rem',
+                            border: 'none',
+                            borderBottom: isRecoletasView ? '2px solid #2563eb' : '2px solid transparent',
+                            background: 'transparent',
+                            color: isRecoletasView ? '#1d4ed8' : '#64748b',
+                            fontWeight: isRecoletasView ? 700 : 600,
+                            fontSize: '0.93rem',
+                            cursor: 'pointer',
+                            marginBottom: '-1px',
+                            transition: 'all 0.15s ease'
+                        }}
+                    >
+                        <RotateCcw size={16} />
+                        Recoletas
+                    </button>
+                </div>
+            )}
+
+            {isRecoletasView ? (
+                <>
+                    {recoletaPatientFilter?.scope === recoletaScope && (
+                        <div className="lab-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', padding: '0.75rem 1rem', marginBottom: '1rem', flexWrap: 'wrap' }}>
+                            <span>Recoletas de <strong>{recoletaPatientFilter.name}</strong></span>
+                            <button type="button" className="lab-btn" onClick={() => setRecoletaPatientFilter(null)}>Ver todos os pacientes</button>
+                        </div>
+                    )}
+                    <GerenciarRecoletas
+                        key={`${recoletaScope}:${recoletaPatientFilter?.scope === recoletaScope ? recoletaPatientFilter.id : 'TODOS'}`}
+                        tenantId={activeTenantId}
+                        patientId={recoletaPatientFilter?.scope === recoletaScope ? recoletaPatientFilter.id : null}
+                        userRole={normalizedRole}
+                        isSuperAdmin={Boolean(isSuperAdmin)}
+                        authLoading={Boolean(authLoading)}
+                    />
+                </>
+            ) : (
+                <>
+                    <div className="lab-filters-card" style={{ boxShadow: '0 1px 3px rgba(0, 0, 0, 0.05)', marginBottom: '1.5rem' }}>
+                        <div className="lab-filter-group" style={{ margin: 0 }}>
+                            <label style={{ fontSize: '1rem', fontWeight: 600, color: '#1e293b', marginBottom: '0.5rem' }}>Localizar Paciente</label>
+                            <div style={{ position: 'relative', width: '100%' }}>
+                                <Search size={18} className="lab-search-icon" style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: '#64748b' }} />
+                                <input 
+                                    ref={searchRef}
+                                    type="text" 
+                                    placeholder="Digite o nome, código, CNS ou CPF..." 
+                                    value={searchTerm}
+                                    onChange={handleSearchTermChange}
+                                    onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            // Enter não faz mais a busca manual, apenas previne submissões indevidas
+                                        }
+                                    }}
+                                    style={{ width: '100%', padding: '0.85rem 2.5rem 0.85rem 2.5rem', fontSize: '1.05rem', border: '1px solid #cbd5e1', borderRadius: '6px', outline: 'none' }}
+                                />
+                                {isSearchingPatient && (
+                                    <div style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#3b82f6', fontSize: '0.85rem', fontWeight: 500 }}>
+                                        <span>Buscando...</span>
+                                        <Loader2 size={16} className="spin" />
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                        {searchError && (
+                            <div style={{ marginTop: '1rem', padding: '1rem', background: '#fef2f2', border: '1px dashed #ef4444', borderRadius: '8px', textAlign: 'center', color: '#b91c1c', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem' }}>
+                                <AlertCircle size={18} /> {searchError}
+                            </div>
+                        )}
+                        
+                        {successMessage && (
+                            <div style={{ marginTop: '1rem', padding: '1rem', background: '#ecfdf5', border: '1px dashed #10b981', borderRadius: '8px', textAlign: 'center', color: '#047857', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                                <CheckCircle2 size={18} />
+                                {successProtocol ? (
+                                    <>
+                                        <span style={{ fontWeight: 500 }}>Atendimento salvo com sucesso.</span>
+                                        <span style={{
+                                            backgroundColor: '#047857',
+                                            color: '#ffffff',
+                                            padding: '0.2rem 0.65rem',
+                                            borderRadius: '6px',
+                                            fontWeight: 700,
+                                            fontSize: '0.95rem',
+                                            letterSpacing: '0.02em'
+                                        }}>
+                                            PROTOCOLO: {successProtocol}
+                                        </span>
+                                    </>
+                                ) : (
+                                    <span>{successMessage}</span>
+                                )}
                             </div>
                         )}
                     </div>
-                </div>
 
-                {searchError && (
-                    <div style={{ marginTop: '1rem', padding: '1rem', background: '#fef2f2', border: '1px dashed #ef4444', borderRadius: '8px', textAlign: 'center', color: '#b91c1c', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem' }}>
-                        <AlertCircle size={18} /> {searchError}
+                    <div>
+                        {!searchTerm.trim() && !hasSearchedPatient ? (
+                            isLoadingRecent ? (
+                                <div style={{ display: 'flex', justifyContent: 'center', padding: '3rem' }}>
+                                    <Loader2 className="animate-spin text-primary" size={24} />
+                                </div>
+                            ) : (
+                                renderPatientList(
+                                    recentPatients,
+                                    `Pacientes cadastrados hoje (${recentPatients.length})`,
+                                    "Selecione um paciente para iniciar o atendimento ou cadastre um novo.",
+                                    "Nenhum paciente cadastrado hoje.",
+                                    false
+                                )
+                            )
+                        ) : hasSearchedPatient && !searchError ? (
+                            renderPatientList(
+                                pacientesResult,
+                                `Pacientes encontrados (${pacientesResult.length})`,
+                                "Selecione um paciente para iniciar o atendimento.",
+                                "Verifique o nome, código, CPF, RG ou CNS informado.",
+                                true
+                            )
+                        ) : null}
                     </div>
-                )}
-                
-                {successMessage && (
-                    <div style={{ marginTop: '1rem', padding: '1rem', background: '#ecfdf5', border: '1px dashed #10b981', borderRadius: '8px', textAlign: 'center', color: '#047857', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
-                        <CheckCircle2 size={18} />
-                        {successProtocol ? (
-                            <>
-                                <span style={{ fontWeight: 500 }}>Atendimento salvo com sucesso.</span>
-                                <span style={{
-                                    backgroundColor: '#047857',
-                                    color: '#ffffff',
-                                    padding: '0.2rem 0.65rem',
-                                    borderRadius: '6px',
-                                    fontWeight: 700,
-                                    fontSize: '0.95rem',
-                                    letterSpacing: '0.02em'
-                                }}>
-                                    PROTOCOLO: {successProtocol}
-                                </span>
-                            </>
-                        ) : (
-                            <span>{successMessage}</span>
-                        )}
-                    </div>
-                )}
-            </div>
-
-            <div>
-                {!searchTerm.trim() && !hasSearchedPatient ? (
-                    isLoadingRecent ? (
-                        <div style={{ display: 'flex', justifyContent: 'center', padding: '3rem' }}>
-                            <Loader2 className="animate-spin text-primary" size={24} />
-                        </div>
-                    ) : (
-                        renderPatientList(
-                            recentPatients,
-                            `Pacientes cadastrados hoje (${recentPatients.length})`,
-                            "Selecione um paciente para iniciar o atendimento ou cadastre um novo.",
-                            "Nenhum paciente cadastrado hoje.",
-                            false
-                        )
-                    )
-                ) : hasSearchedPatient && !searchError ? (
-                    renderPatientList(
-                        pacientesResult,
-                        `Pacientes encontrados (${pacientesResult.length})`,
-                        "Selecione um paciente para iniciar o atendimento.",
-                        "Verifique o nome, código, CPF, RG ou CNS informado.",
-                        true
-                    )
-                ) : null}
-            </div>
+                </>
+            )}
 
             {/* Modal Operacional */}
             {isOperacionalModalOpen && (

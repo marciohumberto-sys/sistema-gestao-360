@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { useLocation, Navigate } from 'react-router-dom';
 import { formatCpf } from '../../utils/formatters';
@@ -9,6 +9,11 @@ import {
 import './LaboratorioResultados.css';
 import { laboratorioResultadosService } from '../../services/api/laboratorioResultados.service';
 import LaboratorioGerenciarExamesModal from '../../components/laboratorio/LaboratorioGerenciarExamesModal';
+import ModalSolicitarRecoleta, {
+    isLabRecoletaEnabled,
+    canExamRequestRecoleta,
+    RECOLETA_ORIGIN_STAGES
+} from '../../components/laboratorio/ModalSolicitarRecoleta';
 import { useAuth } from '../../context/AuthContext';
 import { canWriteLaboratorio, canAccessLaboratorio } from '../../utils/laboratorioAcl';
 import { 
@@ -160,6 +165,42 @@ const getLocalDateInputValue = (date = new Date()) => {
     return `${year}-${month}-${day}`;
 };
 
+const extractCollectionVersionSnapshot = (result) => {
+    if (!result || typeof result !== 'object' || !result.id) return null;
+    const hasCollectionVersion =
+        Object.prototype.hasOwnProperty.call(result, 'collection_version') &&
+        result.collection_version !== undefined;
+    return {
+        resultId: result.id,
+        hasCollectionVersion,
+        collection_version: hasCollectionVersion ? result.collection_version : undefined
+    };
+};
+
+const applyVersionSnapshotToResult = (result, snapshot) => {
+    if (!result || typeof result !== 'object' || !snapshot || result.id !== snapshot.resultId) {
+        return result;
+    }
+    if (snapshot.hasCollectionVersion) {
+        if (
+            Object.prototype.hasOwnProperty.call(result, 'collection_version') &&
+            result.collection_version === snapshot.collection_version
+        ) {
+            return result;
+        }
+        return {
+            ...result,
+            collection_version: snapshot.collection_version
+        };
+    }
+    if (!Object.prototype.hasOwnProperty.call(result, 'collection_version')) {
+        return result;
+    }
+    const copy = { ...result };
+    delete copy.collection_version;
+    return copy;
+};
+
 const LabRefTooltip = ({ isOpen, anchorEl, paramName, applicableRefText, allRefText, onClose }) => {
     const [style, setStyle] = useState({});
 
@@ -278,6 +319,10 @@ const EXAM_STATUS_CONFIG = {
     label: 'LIBERADO',
     className: 'status-liberado'
   },
+  AGUARDANDO_RECOLETA: {
+    label: 'AGUARDANDO RECOLETA',
+    className: 'status-pendente'
+  },
   CANCELADO: {
     label: 'CANCELADO',
     className: 'status-cancelado'
@@ -288,6 +333,7 @@ const LaboratorioResultados = () => {
     const [loading, setLoading] = useState(true);
     const [attendances, setAttendances] = useState([]); // This stores the full data when an attendance is selected
     const [selectedExamId, setSelectedExamId] = useState(null);
+    const [selectedExamVersionSnapshot, setSelectedExamVersionSnapshot] = useState(null);
     const [formValues, setFormValues] = useState({});
     const [initialFormValues, setInitialFormValues] = useState({});
     const [pendingNavigation, setPendingNavigation] = useState(null);
@@ -301,6 +347,8 @@ const LaboratorioResultados = () => {
     const [showReopenModal, setShowReopenModal] = useState(false);
     const [reopeningResult, setReopeningResult] = useState(false);
     const [showGerenciarExamesModal, setShowGerenciarExamesModal] = useState(false);
+    const [showRecoletaModal, setShowRecoletaModal] = useState(false);
+    const [recoletaModalTarget, setRecoletaModalTarget] = useState(null);
     const [isEditingOrigin, setIsEditingOrigin] = useState(false);
     const [newOriginValue, setNewOriginValue] = useState('');
     const [updatingOrigin, setUpdatingOrigin] = useState(false);
@@ -354,6 +402,8 @@ const LaboratorioResultados = () => {
     const activeCategoryRef = useRef(LAB_EXAM_CATEGORIES.GERAIS);
     const searchRequestIdRef = useRef(0);
     const detailRequestIdRef = useRef(0);
+    const selectedExamIdRef = useRef(null);
+    const examSelectionSeqRef = useRef(0);
     const activeSearchFiltersRef = useRef(searchFilters);
     const [searchResults, setSearchResults] = useState(null);
     const [selectedAttendance, setSelectedAttendance] = useState(null);
@@ -387,7 +437,11 @@ const LaboratorioResultados = () => {
     }) : [];
     const attendanceExams = resultados;
     const currentExamIndex = attendanceExams.findIndex(exam => exam.id === selectedExamId);
-    const selectedResult = resultados.find(r => r.id === selectedExamId) || {};
+    const baseSelectedResult = resultados.find(r => r.id === selectedExamId);
+    const selectedResult = useMemo(() => {
+        if (!baseSelectedResult) return {};
+        return applyVersionSnapshotToResult(baseSelectedResult, selectedExamVersionSnapshot);
+    }, [baseSelectedResult, selectedExamVersionSnapshot]);
     const selectedExamCode = String(selectedResult.exameCodigo || '').trim().toUpperCase();
     const isHemo = selectedExamCode === 'HEMO';
     const isUri = isUriExam(selectedExamCode);
@@ -399,6 +453,23 @@ const LaboratorioResultados = () => {
     const isDigitado = normalizedStatus === 'DIGITADO';
     const canEditResult = (isPendente || isDigitado) && canWriteLaboratorio(currentUserRole);
     const isReadOnly = !canEditResult;
+    const recoletaFeatureEnabled = isLabRecoletaEnabled();
+    // A versão pertence ao formulário carregado, nunca à versão consultada na gravação.
+    const getExpectedCollectionVersion = (resultId) => {
+        const snapshot = selectedExamVersionSnapshot;
+        if (loading || selectedExamIdRef.current !== resultId ||
+            snapshot?.resultId !== resultId || !snapshot.hasCollectionVersion ||
+            !Number.isInteger(snapshot.collection_version) || snapshot.collection_version < 0 ||
+            baseSelectedResult?.id !== resultId ||
+            baseSelectedResult.collection_version !== snapshot.collection_version) {
+            throw new Error('Versão da coleta indisponível ou alterada. Recarregue o exame antes de continuar.');
+        }
+        return snapshot.collection_version;
+    };
+    const canSolicitarRecoleta =
+        recoletaFeatureEnabled &&
+        canWriteLaboratorio(currentUserRole) &&
+        canExamRequestRecoleta(selectedResult);
 
     useEffect(() => {
         if (authLoading || initialSearchDoneRef.current) return;
@@ -406,6 +477,16 @@ const LaboratorioResultados = () => {
         handleSearch();
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [authLoading]);
+
+    const clearSelectedExamSelection = (invalidateDetailRequest = false) => {
+        if (invalidateDetailRequest) {
+            detailRequestIdRef.current += 1;
+        }
+        examSelectionSeqRef.current += 1;
+        selectedExamIdRef.current = null;
+        setSelectedExamId(null);
+        setSelectedExamVersionSnapshot(null);
+    };
 
     const handleFilterKeyDown = (event) => {
         if (event.key === 'Enter') {
@@ -460,7 +541,7 @@ const LaboratorioResultados = () => {
             if (!keepSelectedAttendance) {
                 setSelectedAttendance(null);
                 setAttendances([]);
-                setSelectedExamId(null);
+                clearSelectedExamSelection(true);
                 setFormValues({});
             }
 
@@ -569,9 +650,11 @@ const LaboratorioResultados = () => {
     const handleSelectAttendance = async (att) => {
         if (!att) return;
         lastFocusedExamRef.current = null;
+        setShowRecoletaModal(false);
+        setRecoletaModalTarget(null);
         setIsTransitioningAttendance(true);
         setAttendances([]);
-        setSelectedExamId(null);
+        clearSelectedExamSelection(true);
         setFormValues({});
         setInitialFormValues({});
         setGeneralObservation('');
@@ -587,6 +670,7 @@ const LaboratorioResultados = () => {
     const carregarDados = async (targetRef, currentSelectedId = selectedExamId, targetExamCode = null) => {
         const requestId = ++detailRequestIdRef.current;
         const targetCategory = activeCategoryRef.current;
+        const selectionSeqAtStart = examSelectionSeqRef.current;
         try {
             setLoading(true);
             const isObjRef = targetRef !== null && typeof targetRef === 'object';
@@ -639,11 +723,26 @@ const LaboratorioResultados = () => {
                     return 0;
                 });
 
+                const userSwitchedExamDuringLoad =
+                    examSelectionSeqRef.current !== selectionSeqAtStart &&
+                    selectedExamIdRef.current !== null;
+
+                if (userSwitchedExamDuringLoad && checkUnsavedChanges()) {
+                    const stillExists = sortedResultados.some(r => r.id === selectedExamIdRef.current);
+                    if (stillExists) {
+                        return data;
+                    }
+                }
+
+                const effectiveSelectedId = userSwitchedExamDuringLoad
+                    ? selectedExamIdRef.current
+                    : currentSelectedId;
+
                 let toSelect = null;
-                if (targetExamCode) {
+                if (!userSwitchedExamDuringLoad && targetExamCode) {
                     toSelect = sortedResultados.find(r => r.exameCodigo === targetExamCode);
-                } else if (currentSelectedId) {
-                    toSelect = sortedResultados.find(r => r.id === currentSelectedId);
+                } else if (effectiveSelectedId) {
+                    toSelect = sortedResultados.find(r => r.id === effectiveSelectedId);
                 }
                 
                 if (!toSelect) {
@@ -655,7 +754,7 @@ const LaboratorioResultados = () => {
 
                 selecionarExame(toSelect);
             } else {
-                setSelectedExamId(null);
+                clearSelectedExamSelection(false);
                 setFormValues({});
                 setInitialFormValues({});
             }
@@ -679,7 +778,10 @@ const LaboratorioResultados = () => {
 
 
     const selecionarExame = (result) => {
+        examSelectionSeqRef.current += 1;
+        selectedExamIdRef.current = result?.id || null;
         setSelectedExamId(result.id);
+        setSelectedExamVersionSnapshot(extractCollectionVersionSnapshot(result));
         inputRefs.current = [];
         
         // Equipamento inicial do resultado
@@ -798,10 +900,12 @@ const LaboratorioResultados = () => {
     const executePatientNavigation = async (targetAttendance, targetExamCode) => {
         if (!targetAttendance) return;
         lastFocusedExamRef.current = null;
+        setShowRecoletaModal(false);
+        setRecoletaModalTarget(null);
         // Limpa imediatamente os dados clínicos do atendimento anterior para não exibi-los sob o protocolo de destino
         setIsTransitioningAttendance(true);
         setAttendances([]);
-        setSelectedExamId(null);
+        clearSelectedExamSelection(true);
         setFormValues({});
         setInitialFormValues({});
         setGeneralObservation('');
@@ -899,7 +1003,7 @@ const LaboratorioResultados = () => {
         lastFocusedExamRef.current = null;
         setSelectedAttendance(null);
         setAttendances([]);
-        setSelectedExamId(null);
+        clearSelectedExamSelection(false);
         setFormValues({});
         setInitialFormValues({});
         setGeneralObservation('');
@@ -912,6 +1016,8 @@ const LaboratorioResultados = () => {
         setIsEditingProtocol(false);
         setIsEditingPatientCode(false);
         setDisambiguationOptions(null);
+        setShowRecoletaModal(false);
+        setRecoletaModalTarget(null);
         setSearchResults(null);
         setNextCursor(0);
         setHasMore(false);
@@ -930,6 +1036,7 @@ const LaboratorioResultados = () => {
 
     const handleSelectExamWithCheck = (result, skipUnsavedCheck = false) => {
         if (!result) return;
+        if (!skipUnsavedCheck && (saving || reopeningResult)) return;
         if (!skipUnsavedCheck && checkUnsavedChanges()) {
             setPendingNavigation(result);
             setShowUnsavedModal(true);
@@ -945,9 +1052,11 @@ const LaboratorioResultados = () => {
             setShowUnsavedModal(true);
         } else {
             lastFocusedExamRef.current = null;
+            setShowRecoletaModal(false);
+            setRecoletaModalTarget(null);
             setSelectedAttendance(null);
             setAttendances([]);
-            setSelectedExamId(null);
+            clearSelectedExamSelection(true);
             setFormValues({});
             setInitialFormValues({});
             setGeneralObservation('');
@@ -957,9 +1066,11 @@ const LaboratorioResultados = () => {
 
     const confirmNavigation = () => {
         if (pendingNavigation === 'back_to_search') {
+            setShowRecoletaModal(false);
+            setRecoletaModalTarget(null);
             setSelectedAttendance(null);
             setAttendances([]);
-            setSelectedExamId(null);
+            clearSelectedExamSelection(true);
             setFormValues({});
             setInitialFormValues({});
             setGeneralObservation('');
@@ -1239,12 +1350,12 @@ const LaboratorioResultados = () => {
 
     useEffect(() => {
         if (!selectedExamId || loading || saving || isReadOnly) return;
-        if (showUnsavedModal || showReopenModal || showGerenciarExamesModal) return;
+        if (showUnsavedModal || showReopenModal || showGerenciarExamesModal || showRecoletaModal) return;
 
         if (lastFocusedExamRef.current === selectedExamId) return;
 
         const timer = setTimeout(() => {
-            if (showUnsavedModal || showReopenModal || showGerenciarExamesModal) return;
+            if (showUnsavedModal || showReopenModal || showGerenciarExamesModal || showRecoletaModal) return;
 
             const focused = focusFirstEditableField();
             if (focused) {
@@ -1253,10 +1364,12 @@ const LaboratorioResultados = () => {
         }, 50);
 
         return () => clearTimeout(timer);
-    }, [selectedExamId, loading, saving, isReadOnly, showUnsavedModal, showReopenModal, showGerenciarExamesModal]);
+    }, [selectedExamId, loading, saving, isReadOnly, showUnsavedModal, showReopenModal, showGerenciarExamesModal, showRecoletaModal]);
 
     useEffect(() => {
         const handleKeyDown = (e) => {
+            if (showRecoletaModal) return;
+
             if (e.key === 'Escape' && disambiguationOptions) {
                 setDisambiguationOptions(null);
                 return;
@@ -1273,7 +1386,7 @@ const LaboratorioResultados = () => {
             }
 
             if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-                if (showUnsavedModal || disambiguationOptions || showReopenModal || showGerenciarExamesModal) return;
+                if (showUnsavedModal || disambiguationOptions || showReopenModal || showGerenciarExamesModal || showRecoletaModal) return;
 
                 // Proteção durante a digitação: não navegar se o foco estiver em elementos editáveis
                 const target = e.target;
@@ -1300,7 +1413,7 @@ const LaboratorioResultados = () => {
         };
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [showUnsavedModal, disambiguationOptions, showReopenModal, showGerenciarExamesModal, reopeningResult, selectedAttendance, searchResults, loading, saving, formValues, initialFormValues, selectedResult]);
+    }, [showUnsavedModal, disambiguationOptions, showReopenModal, showGerenciarExamesModal, showRecoletaModal, reopeningResult, selectedAttendance, searchResults, loading, saving, formValues, initialFormValues, selectedResult]);
 
     const handleTooltipEnter = (e, paramName, applicableRefText, allRefText) => {
         if (tooltipTimeoutRef.current) clearTimeout(tooltipTimeoutRef.current);
@@ -1377,14 +1490,108 @@ const LaboratorioResultados = () => {
         setShowReopenModal(true);
     };
 
+    const handleOpenRecoletaModal = () => {
+        if (!canSolicitarRecoleta || saving || reopeningResult) return;
+
+        const versionSnapshot =
+            selectedExamVersionSnapshot && selectedExamVersionSnapshot.resultId === selectedResult.id
+                ? selectedExamVersionSnapshot
+                : extractCollectionVersionSnapshot(selectedResult);
+
+        setRecoletaModalTarget({
+            resultId: selectedResult.id,
+            attendanceId: currentAttendance?.id || selectedAttendance?.id || null,
+            tenantId: currentAttendance?.tenant_id || selectedAttendance?.tenant_id || currentTenantId || null,
+            protocolNumber: currentAttendance?.protocol_number || selectedAttendance?.protocol_number || null,
+            attendanceExamId: selectedResult.attendance_exam_id || null,
+            hasCollectionVersion: Boolean(versionSnapshot?.hasCollectionVersion),
+            expectedCollectionVersion: versionSnapshot?.hasCollectionVersion
+                ? versionSnapshot.collection_version
+                : undefined,
+            status: selectedResult.status,
+            patientName: currentAttendance?.pacienteNome || selectedAttendance?.pacienteNome || 'Não informado',
+            protocolDisplay: formatProtocolDisplay(
+                currentAttendance?.protocol_number || selectedAttendance?.protocol_number
+            ),
+            examCode: selectedResult.exameCodigo || '',
+            examName: selectedResult.exameNome || '',
+            collectionDate: selectedResult.collection_version > 0 ? (selectedResult.collection_date || null) :
+                selectedResult.collection_date ||
+                currentAttendance?.collection_date ||
+                currentAttendance?.attendance_date ||
+                selectedAttendance?.attendance_date ||
+                null,
+            originStage: RECOLETA_ORIGIN_STAGES.RESULTADOS
+        });
+        setShowRecoletaModal(true);
+    };
+
+    const handleRecoletaSuccess = async (_response, targetSnapshot) => {
+        setShowRecoletaModal(false);
+        setRecoletaModalTarget(null);
+
+        setFeedbackMsg({
+            type: 'success',
+            text: 'Solicitação de recoleta registrada com sucesso.'
+        });
+        setTimeout(() => setFeedbackMsg(null), 5000);
+
+        const activeAttId = currentAttendance?.id || selectedAttendance?.id || null;
+        const targetAttId = targetSnapshot?.attendanceId || null;
+        if (targetAttId && activeAttId && activeAttId !== targetAttId) {
+            return;
+        }
+
+        const activeExamIdBeforeReload = selectedExamIdRef.current;
+        const switchedToAnotherDirtyExam =
+            Boolean(activeExamIdBeforeReload) &&
+            activeExamIdBeforeReload !== targetSnapshot?.resultId &&
+            checkUnsavedChanges();
+
+        if (switchedToAnotherDirtyExam) {
+            return;
+        }
+
+        await carregarDados(
+            {
+                attendanceId: targetAttId || activeAttId,
+                tenantId: targetSnapshot?.tenantId || currentTenantId || null,
+                protocolNumber:
+                    targetSnapshot?.protocolNumber ||
+                    currentAttendance?.protocol_number ||
+                    selectedAttendance?.protocol_number ||
+                    null
+            },
+            activeExamIdBeforeReload || targetSnapshot?.resultId || null
+        );
+    };
+
     const handleConfirmReopen = async () => {
         if (!selectedResult?.id || reopeningResult) return;
+        const targetResultId = selectedResult.id;
+        const targetSelectionSeq = examSelectionSeqRef.current;
+        const targetDetailReqId = detailRequestIdRef.current;
+        const targetCategory = activeCategoryRef.current;
 
         try {
             setReopeningResult(true);
             setFeedbackMsg(null);
 
-            await laboratorioResultadosService.reabrirResultadoParaCorrecao(selectedResult.id);
+            if (recoletaFeatureEnabled) {
+                await laboratorioResultadosService.reabrirResultadoParaCorrecaoVersionado(
+                    targetResultId, getExpectedCollectionVersion(targetResultId)
+                );
+            } else {
+                await laboratorioResultadosService.reabrirResultadoParaCorrecao(targetResultId);
+            }
+            if (
+                activeCategoryRef.current !== targetCategory ||
+                selectedExamIdRef.current !== targetResultId ||
+                examSelectionSeqRef.current !== targetSelectionSeq ||
+                detailRequestIdRef.current !== targetDetailReqId
+            ) {
+                return;
+            }
             setShowReopenModal(false);
 
             await carregarDados(
@@ -1393,7 +1600,7 @@ const LaboratorioResultados = () => {
                     tenantId: currentAttendance?.tenant_id || selectedAttendance?.tenant_id || currentTenantId || null,
                     protocolNumber: selectedAttendance?.protocol_number || currentAttendance?.protocol_number || null
                 },
-                selectedResult.id
+                targetResultId
             );
 
             setFeedbackMsg({
@@ -1422,6 +1629,12 @@ const LaboratorioResultados = () => {
             setTimeout(() => setFeedbackMsg(null), 4000);
             return false;
         }
+
+        if (!selectedExamId) return false;
+        const savingExamId = selectedExamId;
+        const savingSelectionSeq = examSelectionSeqRef.current;
+        const savingDetailReqId = detailRequestIdRef.current;
+        const savingCategory = activeCategoryRef.current;
 
         try {
             const wasDigitado = String(selectedResult?.status || '').trim().toUpperCase() === 'DIGITADO';
@@ -1597,15 +1810,26 @@ const LaboratorioResultados = () => {
                 setGeneralObservation(finalGeneralObs);
             }
 
-            await laboratorioResultadosService.salvarResultados(
-                selectedExamId, 
-                valuesToSave, 
-                finalGeneralObs,
-                {
-                    selectedAnalyzer,
-                    isAnalyzerChanged
-                }
-            );
+            if (recoletaFeatureEnabled) {
+                await laboratorioResultadosService.salvarResultadosVersionado(
+                    savingExamId, getExpectedCollectionVersion(savingExamId),
+                    valuesToSave, finalGeneralObs, { selectedAnalyzer, isAnalyzerChanged }
+                );
+            } else {
+                await laboratorioResultadosService.salvarResultados(
+                    savingExamId, valuesToSave, finalGeneralObs,
+                    { selectedAnalyzer, isAnalyzerChanged }
+                );
+            }
+
+            if (
+                activeCategoryRef.current !== savingCategory ||
+                selectedExamIdRef.current !== savingExamId ||
+                examSelectionSeqRef.current !== savingSelectionSeq ||
+                detailRequestIdRef.current !== savingDetailReqId
+            ) {
+                return false;
+            }
 
             const isLegacyWithoutChoice = !selectedResult?.savedAnalyzer && Boolean(selectedResult?.typed_at) && !isAnalyzerChanged;
             const analyzerToRemember = !isLegacyWithoutChoice ? (selectedAnalyzer || selectedResult?.savedAnalyzer || null) : null;
@@ -1619,8 +1843,12 @@ const LaboratorioResultados = () => {
                     tenantId: currentAttendance?.tenant_id || selectedAttendance?.tenant_id || currentTenantId || null,
                     protocolNumber: selectedAttendance?.protocol_number || currentAttendance?.protocol_number || null
                 },
-                selectedExamId
+                savingExamId
             );
+
+            if (activeCategoryRef.current !== savingCategory) {
+                return false;
+            }
             
             setSaveStatus('success');
             setIsAnalyzerChanged(false);
@@ -1649,7 +1877,7 @@ const LaboratorioResultados = () => {
             });
 
             if (hasPendente) {
-                const currentIdx = sortedResults.findIndex(r => r.id === selectedExamId);
+                const currentIdx = sortedResults.findIndex(r => r.id === savingExamId);
                 let nextPendingExam = null;
                 for (let i = currentIdx + 1; i < sortedResults.length; i++) {
                     if (isPendingStatus(sortedResults[i].status)) {
@@ -1727,7 +1955,11 @@ const LaboratorioResultados = () => {
         } catch (err) {
             console.error('[LaboratorioResultados] Erro ao salvar:', err);
             setSaveStatus('error');
-            setFeedbackMsg({ type: 'error', text: 'Erro ao salvar resultado. Tente novamente.' });
+            setFeedbackMsg({ type: 'error', text: recoletaFeatureEnabled
+                ? (err?.code === '40001'
+                    ? 'A coleta foi alterada ou houve conflito de gravação. Recarregue o exame antes de continuar.'
+                    : err?.message || 'Não foi possível gravar o resultado. Atualize o exame.')
+                : 'Erro ao salvar resultado. Tente novamente.' });
             
             setTimeout(() => {
                 setSaveStatus('idle');
@@ -1856,6 +2088,7 @@ const LaboratorioResultados = () => {
     };
 
     const getReadOnlyMessage = (status) => {
+        if (recoletaFeatureEnabled && status === 'AGUARDANDO_RECOLETA') return 'Este exame aguarda uma nova coleta. Registre a coleta na aba Recoletas do Atendimento antes de digitar.';
         if (status === 'CONFERIDO' || status === 'AGUARDANDO_LIBERACAO' || status === 'AGUARDANDO LIBERACAO') {
             return 'Este exame já foi conferido e está aguardando a liberação do laudo.';
         }
@@ -1869,11 +2102,12 @@ const LaboratorioResultados = () => {
     };
 
     // Ação de Enviar para conferência só fica bloqueada se TODOS estiverem liberados/conferidos ou cancelados
-    const resultadosAtivosParaConferencia = resultados.filter(item => String(item.status).toUpperCase() !== 'CANCELADO');
+    const resultadosAtivosParaConferencia = resultados.filter(item => String(item.status).toUpperCase() !== 'CANCELADO' && (!recoletaFeatureEnabled || String(item.status).toUpperCase() !== 'AGUARDANDO_RECOLETA'));
     const isEnvioConferenciaDisabled = resultadosAtivosParaConferencia.length === 0 || 
         resultadosAtivosParaConferencia.every(item => ['CONFERIDO', 'LIBERADO'].includes(String(item.status).toUpperCase()));
 
     const ATTENDANCE_STATUS_VISUALS = {
+        'Aguardando recoleta': { cssClass: 'status-pendente', border: '#d97706', text: '#b45309' },
         'Sem exames': { cssClass: 'status-warning', border: '#94a3b8', text: '#475569' },
         'Laudo liberado': { cssClass: EXAM_STATUS_CONFIG['LIBERADO'].className, border: '#10b981', text: '#047857' },
         'Liberado': { cssClass: EXAM_STATUS_CONFIG['LIBERADO'].className, border: '#10b981', text: '#047857' },
@@ -1892,6 +2126,7 @@ const LaboratorioResultados = () => {
         const hasPendente = exames.some(e => String(e.status).toUpperCase() === 'PENDENTE');
         if (hasPendente) return { label: 'Em digitação', cssClass: ATTENDANCE_STATUS_VISUALS['Em digitação'].cssClass };
         
+        if (recoletaFeatureEnabled && exames.some(e => e.status === 'AGUARDANDO_RECOLETA') && !exames.some(e => ['DIGITADO', 'CONFERIDO'].includes(e.status))) return { label: 'Aguardando recoleta', cssClass: 'status-pendente' };
         const hasDigitadoWaitingConf = exames.some(e => String(e.status).toUpperCase() === 'DIGITADO' && e.requires_conference === true);
         if (hasDigitadoWaitingConf) return { label: 'Aguardando conferência', cssClass: ATTENDANCE_STATUS_VISUALS['Aguardando conferência'].cssClass };
         
@@ -1900,6 +2135,7 @@ const LaboratorioResultados = () => {
 
     const renderExamsSummary = (att) => {
         const parts = [];
+        if (recoletaFeatureEnabled && att.examesAguardandoRecoleta > 0) parts.push(<span key="rec" style={{ color: '#b45309', fontWeight: 500 }}>{att.examesAguardandoRecoleta} aguardando recoleta</span>);
         if (att.examesLiberados > 0) {
             parts.push(
                 <span key="lib" style={{ color: '#059669', fontWeight: 500 }}>
@@ -2011,7 +2247,7 @@ const LaboratorioResultados = () => {
                 <div className={`lab-filters-card ${selectedAttendance ? 'compact' : ''}`}>
                 <div className="lab-filters-grid">
                     <div className="lab-filter-group">
-                        <label>Data Inicial</label>
+                        <label>{recoletaFeatureEnabled ? 'Data da coleta' : 'Data Inicial'}</label>
                         <input type="date" className="lab-input" value={searchFilters.date} onChange={(e) => setSearchFilters({...searchFilters, date: e.target.value})} onKeyDown={handleFilterKeyDown} />
                     </div>
                     <div className="lab-filter-group">
@@ -2038,6 +2274,7 @@ const LaboratorioResultados = () => {
                         <select className="lab-select" value={searchFilters.status} onChange={(e) => setSearchFilters({...searchFilters, status: e.target.value})}>
                             <option value="Todos">Todos</option>
                             <option value="Em digitação">Em digitação</option>
+                            {recoletaFeatureEnabled && <option value="Aguardando recoleta">Aguardando recoleta (sem filtro de data)</option>}
                             <option value="Aguardando conferência">Aguardando conferência</option>
                             <option value="Conferidos">Conferidos</option>
                             <option value="Liberados">Liberados</option>
@@ -2129,7 +2366,7 @@ const LaboratorioResultados = () => {
                                             </span>
                                             {att.attendance_date && (
                                                 <span style={{ fontSize: '0.8rem', color: '#475569', background: '#f1f5f9', padding: '0.2rem 0.6rem', borderRadius: '20px', fontWeight: '600', border: '1px solid #e2e8f0', whiteSpace: 'nowrap' }}>
-                                                    Data: {att.attendance_date.split('-').reverse().join('/')}
+                                                    {recoletaFeatureEnabled ? 'Atendimento original:' : 'Data:'} {att.attendance_date.split('-').reverse().join('/')}
                                                 </span>
                                             )}
                                             <button className="lab-btn lab-btn-primary" onClick={() => handleSelectAttendance(att)} style={{ whiteSpace: 'nowrap' }}>
@@ -2708,10 +2945,11 @@ const LaboratorioResultados = () => {
                                     <div className="lab-exam-item-header">
                                         <span className="lab-exam-code">{res.exameCodigo}</span>
                                         <span className={`lab-status-tag ${EXAM_STATUS_CONFIG[String(res.status || 'PENDENTE').toUpperCase()]?.className || 'status-pendente'}`}>
-                                            {res.status || 'PENDENTE'}
+                                            {EXAM_STATUS_CONFIG[String(res.status || 'PENDENTE').toUpperCase()]?.label || res.status || 'PENDENTE'}
                                         </span>
                                     </div>
                                     <div className="lab-exam-name">{res.exameNome}</div>
+                                    {recoletaFeatureEnabled && res.collection_version > 0 && <small>Recoleta {res.collection_version} · {res.collection_date ? res.collection_date.split('-').reverse().join('/') : 'Sem nova coleta'}</small>}
                                 </div>
                             ))}
                         </div>
@@ -2727,6 +2965,7 @@ const LaboratorioResultados = () => {
                             <div className="lab-typing-header">
                                 <div className="lab-typing-title">
                                     <h2>{selectedResult.exameCodigo} — {selectedResult.exameNome}</h2>
+                                    {recoletaFeatureEnabled && selectedResult.collection_version > 0 && <small>Recoleta {selectedResult.collection_version} · {selectedResult.collection_date ? selectedResult.collection_date.split('-').reverse().join('/') : 'Sem data de nova coleta'}</small>}
                                     <div className="lab-typing-badges">
                                         <span className="lab-badge lab-badge-gray">Parâmetros: {selectedResult.structuredValues?.length || 0}</span>
                                     </div>
@@ -2752,9 +2991,30 @@ const LaboratorioResultados = () => {
                                             </select>
                                         </div>
                                     )}
+                                    {canSolicitarRecoleta && (
+                                        <button
+                                            type="button"
+                                            className="lab-btn lab-btn-outline"
+                                            onClick={handleOpenRecoletaModal}
+                                            disabled={saving || reopeningResult}
+                                            style={{
+                                                padding: '0.32rem 0.65rem',
+                                                fontSize: '0.78rem',
+                                                color: '#475569',
+                                                borderColor: '#cbd5e1',
+                                                background: '#ffffff',
+                                                gap: '0.35rem',
+                                                whiteSpace: 'nowrap'
+                                            }}
+                                            title="Solicitar nova coleta para este exame"
+                                        >
+                                            <RotateCcw size={13} />
+                                            Solicitar recoleta
+                                        </button>
+                                    )}
                                     <div className="lab-typing-status">
                                         <span className={`lab-status-tag ${EXAM_STATUS_CONFIG[String(selectedResult.status || 'PENDENTE').toUpperCase()]?.className || 'status-pendente'}`}>
-                                            {selectedResult.status}
+                                            {EXAM_STATUS_CONFIG[String(selectedResult.status || 'PENDENTE').toUpperCase()]?.label || selectedResult.status || 'PENDENTE'}
                                         </span>
                                     </div>
                                 </div>
@@ -3516,7 +3776,7 @@ const LaboratorioResultados = () => {
                                 lastFocusedExamRef.current = null;
                                 setSelectedAttendance(null);
                                 setAttendances([]);
-                                setSelectedExamId(null);
+                                clearSelectedExamSelection(true);
                                 setFormValues({});
                                 setInitialFormValues({});
                                 setGeneralObservation('');
@@ -3532,6 +3792,17 @@ const LaboratorioResultados = () => {
                             }
                         }
                     }}
+                />
+            )}
+            {recoletaFeatureEnabled && (
+                <ModalSolicitarRecoleta
+                    isOpen={showRecoletaModal}
+                    target={recoletaModalTarget}
+                    onClose={() => {
+                        setShowRecoletaModal(false);
+                        setRecoletaModalTarget(null);
+                    }}
+                    onSuccess={handleRecoletaSuccess}
                 />
             )}
         </div>

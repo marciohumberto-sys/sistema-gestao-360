@@ -7,6 +7,20 @@ import {
 } from '../../utils/citologiaHelpers';
 
 const citologiaExamIdsCache = new Map();
+const RECOLETA_ENABLED = import.meta.env.VITE_LAB_RECOLETA_ENABLED === 'true';
+// A mesma FK explícita usada na Etapa 11: ler versão e data da nova amostra
+// na mesma consulta, sem misturar snapshots separados do protocolo.
+const REPORT_COLLECTION_RELATION = 'coleta:lab_attendance_exams!lab_results_attendance_exam_fk(id,attendance_id,exam_id,collection_date,collection_time)';
+const linkedReportCollection = row => Array.isArray(row?.coleta) ? row.coleta[0] : row?.coleta;
+const withReportCollection = fields => RECOLETA_ENABLED ? `${fields}, ${REPORT_COLLECTION_RELATION}` : fields;
+
+function assertRecoletaCollection(exam, result) {
+    if (!exam || exam.id !== result.attendance_exam_id || exam.exam_id !== result.exam_id ||
+        exam.attendance_id !== result.attendance_id ||
+        !exam.collection_date || !exam.collection_time) {
+        throw new Error('Data/hora ou vínculo da nova coleta indisponível. Atualize a pesquisa.');
+    }
+}
 
 const normalizeLaudosCategory = (categoria) => {
     if (categoria === undefined || categoria === null) return null;
@@ -331,7 +345,7 @@ export const laboratorioLaudosService = {
                 const chunk = attIds.slice(i, i + 100);
                 let query = supabase
                     .from('lab_results')
-                    .select('id, attendance_id, attendance_exam_id, exam_id, status, created_at, general_observation, typed_at, checked_at, released_at, responsible_name, responsible_crbm, responsible_signature_path, last_printed_at, last_downloaded_at, analyzer_name')
+                    .select(withReportCollection('id, attendance_id, attendance_exam_id, exam_id, status, collection_version, created_at, general_observation, typed_at, checked_at, released_at, responsible_name, responsible_crbm, responsible_signature_path, last_printed_at, last_downloaded_at, analyzer_name'))
                     .in('attendance_id', chunk);
 
                 if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
@@ -434,11 +448,16 @@ export const laboratorioLaudosService = {
                     }
                     return true;
                 });
-                const attExam =
-                    (r.attendance_exam_id
-                        ? categoryAttExams.find(ae => ae.id === r.attendance_exam_id)
-                        : null) ||
-                    categoryAttExams.find(ae => ae.exam_id === r.exam_id);
+                const linkedAttExam = r.attendance_exam_id
+                    ? categoryAttExams.find(ae => ae.id === r.attendance_exam_id)
+                    : null;
+                if (RECOLETA_ENABLED && (!Number.isInteger(r.collection_version) || r.collection_version < 0)) {
+                    throw new Error('Versão da coleta indisponível. Atualize a pesquisa.');
+                }
+                const isRecoletado = RECOLETA_ENABLED && r.collection_version > 0;
+                const attExam = isRecoletado ? linkedReportCollection(r)
+                    : (linkedAttExam || categoryAttExams.find(ae => ae.exam_id === r.exam_id));
+                if (isRecoletado) assertRecoletaCollection(attExam, r);
 
                 let idade = '';
                 if (pat.birth_date) {
@@ -451,6 +470,7 @@ export const laboratorioLaudosService = {
                     id: r.id, 
                     result_id: r.id,
                     resultId: r.id,
+                    attendance_exam_id: r.attendance_exam_id,
                     patient_id: pat.id,
                     attendance_id: att.id,
                     attendanceId: att.id,
@@ -487,6 +507,7 @@ export const laboratorioLaudosService = {
                     collection_date: attExam?.collection_date || att.attendance_date || null,
                     collection_time: attExam?.collection_time || att.attendance_time || null,
                     status: r.status,
+                    collection_version: r.collection_version,
                     observacaoGeral: r.general_observation,
                     result_created_at: r.created_at,
                     typed_at: r.typed_at,
@@ -518,6 +539,68 @@ export const laboratorioLaudosService = {
             console.error('Erro ao buscar laudos:', error);
             throw error;
         }
+    },
+
+    // Operações versionadas: nenhum fallback para a versão atual do banco.
+    carregarDetalhesLaudoVersionado: async (exam) => {
+        const version = exam?.collection_version;
+        if (!exam?.id || !Number.isInteger(version) || version < 0) {
+            throw new Error('Versão da coleta indisponível. Atualize a pesquisa.');
+        }
+        const { data, error } = await supabase.from('lab_results')
+            .select(withReportCollection('id, attendance_id, attendance_exam_id, exam_id, collection_version, status, released_at, typed_at, checked_at, lab_result_values(*)'))
+            .eq('id', exam.id).single();
+        if (error) throw error;
+        const sameDate = (x, y) => (x == null && y == null) ||
+            (x != null && y != null && Date.parse(x) === Date.parse(y));
+        if (!data || data.collection_version !== version || data.status !== exam.status ||
+            !sameDate(data.released_at, exam.released_at) || !sameDate(data.typed_at, exam.typed_at) ||
+            !sameDate(data.checked_at, exam.checked_at)) {
+            throw Object.assign(new Error('O laudo foi alterado. Atualize a pesquisa antes de continuar.'), { code: '40001' });
+        }
+        if (RECOLETA_ENABLED && version > 0) {
+            const linked = linkedReportCollection(data);
+            assertRecoletaCollection(linked, data);
+            if (linked.id !== exam.attendance_exam_id || linked.collection_date !== exam.collection_date ||
+                linked.collection_time !== exam.collection_time) {
+                throw Object.assign(new Error('A coleta do laudo foi alterada. Atualize a pesquisa.'), { code: '40001' });
+            }
+        }
+        return [...(data.lab_result_values || [])].sort((x, y) => (x.display_order ?? 0) - (y.display_order ?? 0));
+    },
+
+    liberarLaudoVersionado: async (resultId, version) => {
+        if (!resultId || !Number.isInteger(version) || version < 0) throw new Error('Versão da coleta indisponível. Atualize o exame.');
+        const { data, error } = await supabase.rpc('rpc_lab_result_action_versioned', {
+            p_result_id: resultId, p_expected_collection_version: version, p_action: 'LIBERAR'
+        });
+        if (error) throw error;
+        return data;
+    },
+
+    registrarEmissaoVersionada: async (tenantId, exams, action) => {
+        if (!tenantId || !Array.isArray(exams) || !exams.length || !['PRINT', 'DOWNLOAD'].includes(action)) {
+            throw new Error('Dados da emissão inválidos.');
+        }
+        const items = exams.map(ex => {
+            if (!ex?.id || !Number.isInteger(ex.collection_version) || ex.collection_version < 0 ||
+                ex.status !== 'LIBERADO' || !ex.released_at || !Number.isFinite(Date.parse(ex.released_at))) {
+                throw new Error('Laudo não liberado ou versão indisponível. Atualize a pesquisa.');
+            }
+            return { result_id: ex.id, collection_version: ex.collection_version, released_at: ex.released_at };
+        });
+        const unique = new Map();
+        for (const item of items) {
+            const existing = unique.get(item.result_id);
+            if (existing && JSON.stringify(existing) !== JSON.stringify(item)) throw new Error('Seleção com versões divergentes. Atualize a pesquisa.');
+            unique.set(item.result_id, item);
+        }
+        const { data, error } = await supabase.rpc('rpc_lab_register_report_emission_versioned', {
+            p_tenant_id: tenantId, p_items: [...unique.values()], p_action: action
+        });
+        if (error) throw error;
+        if (!data?.recorded_at || data.count !== unique.size) throw new Error('A emissão não foi confirmada pelo banco.');
+        return data.recorded_at;
     },
 
     registrarAcaoLaudos: async (resultIds, action) => {
@@ -680,7 +763,7 @@ export const laboratorioLaudosService = {
             // Find attendances for this patient in the same tenant
             const { data: attendances, error: attErr } = await supabase
                 .from('lab_attendances')
-                .select('id, attendance_date, lab_attendance_exams(exam_id, collection_date, collection_time)')
+                .select('id, attendance_date, lab_attendance_exams(id, exam_id, collection_date, collection_time)')
                 .eq('patient_id', patientId.trim());
             
             if (attErr) throw attErr;
@@ -703,7 +786,7 @@ export const laboratorioLaudosService = {
             // Find results
             const { data: results, error: resErr } = await supabase
                 .from('lab_results')
-                .select('id, attendance_id, status, checked_at, released_at, typed_at')
+                .select(withReportCollection('id, attendance_id, attendance_exam_id, exam_id, collection_version, status, checked_at, released_at, typed_at'))
                 .in('attendance_id', attendanceIds)
                 .eq('exam_id', examId)
                 .in('status', ['CONFERIDO', 'LIBERADO'])
@@ -726,7 +809,15 @@ export const laboratorioLaudosService = {
             // Consolidate data
             const historico = results.map(r => {
                 const att = attendances.find(a => a.id === r.attendance_id);
-                const attExam = att?.lab_attendance_exams?.find(ae => ae.exam_id === examId);
+                if (RECOLETA_ENABLED && (!Number.isInteger(r.collection_version) || r.collection_version < 0)) return null;
+                const isRecoletado = RECOLETA_ENABLED && r.collection_version > 0;
+                const attExam = isRecoletado
+                    ? linkedReportCollection(r)
+                    : att?.lab_attendance_exams?.find(ae => ae.exam_id === examId);
+                // Nunca usar a data original/horário genérico para um histórico de nova coleta.
+                if (isRecoletado) {
+                    try { assertRecoletaCollection(attExam, r); } catch { return null; }
+                }
                 
                 const resultValues = values.filter(v => v.result_id === r.id);
                 if (resultValues.length === 0) return null;
@@ -818,7 +909,7 @@ export const laboratorioLaudosService = {
             // 2. Buscar resultados em lab_results
             const { data: results, error: resErr } = await supabase
                 .from('lab_results')
-                .select('id, attendance_exam_id, exam_id, status')
+                .select('id, attendance_exam_id, exam_id, status, collection_version')
                 .eq('attendance_id', attId)
                 .neq('status', 'CANCELADO');
 
@@ -870,6 +961,7 @@ export const laboratorioLaudosService = {
                         exameCodigo: ex.code || '',
                         exameNome: ex.name || '',
                         status: rawStatus,
+                        collection_version: r?.collection_version,
                         isLiberado,
                         isPendente: !isLiberado,
                         examePrintOrder: ex.print_order ?? 999,
@@ -890,6 +982,7 @@ export const laboratorioLaudosService = {
                         exameCodigo: ex.code || '',
                         exameNome: ex.name || '',
                         status: rawStatus,
+                        collection_version: r?.collection_version,
                         isLiberado,
                         isPendente: !isLiberado,
                         examePrintOrder: ex.print_order ?? 999,

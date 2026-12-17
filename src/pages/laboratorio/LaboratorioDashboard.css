@@ -540,3 +540,9 @@
     color: #94a3b8;
     margin-top: 3px;
 }
+
+/* Com recoletas, permitir uma terceira linha sem alterar o layout legado. */
+.lab-indicadores-grid.lab-indicadores-grid-recoleta {
+    grid-template-rows: none;
+    grid-auto-rows: minmax(0, 1fr);
+}

@@ -1,5 +1,7 @@
 import { supabase } from '../lib/supabase';
 
+const RECOLETA_ENABLED = import.meta.env.VITE_LAB_RECOLETA_ENABLED === 'true';
+
 // Helper de parsing seguro de data/hora em America/Recife (UTC-3)
 function parseRecifeDateTime(dateStr, timeStr) {
     if (!dateStr || !timeStr) return null;
@@ -75,9 +77,10 @@ class LaboratorioDashboardService {
     // Definimos o mesmo TENANT_ID usado no laboratório
     static TENANT_ID = '6e9e8e54-c9ec-42cf-a2a2-6f5e0ae8d832';
 
-    async fetchLaboratorioDashboardData() {
+    async fetchLaboratorioDashboardData(activeTenantId = null) {
         try {
-            const tenantId = LaboratorioDashboardService.TENANT_ID;
+            const tenantId = RECOLETA_ENABLED ? activeTenantId : LaboratorioDashboardService.TENANT_ID;
+            if (!tenantId) throw new Error('Tenant ativo indisponível.');
 
             // 1. Data Local (America/Recife)
             const options = { timeZone: 'America/Recife', year: 'numeric', month: '2-digit', day: '2-digit' };
@@ -195,6 +198,7 @@ class LaboratorioDashboardService {
                 // 4.2 Classificação de Status
                 let contagemStatus = {
                     aguardando_coleta: 0,
+                    aguardando_recoleta: 0,
                     aguardando_digitacao: 0,
                     resultado_digitado: 0,
                     aguardando_conferencia: 0,
@@ -210,7 +214,9 @@ class LaboratorioDashboardService {
                     const e = todayExamsMap[attExam.exam_id] || {};
                     const hasColeta = attExam.collection_date || attExam.collection_time;
 
-                    if (r && r.status === 'CANCELADO') {
+                    if (RECOLETA_ENABLED && (r?.status === 'AGUARDANDO_RECOLETA' || attExam.status === 'AGUARDANDO_RECOLETA')) {
+                        contagemStatus.aguardando_recoleta++;
+                    } else if (r && r.status === 'CANCELADO') {
                         contagemStatus.cancelado++;
                     } else if (r && r.status === 'LIBERADO') {
                         contagemStatus.liberado++;
@@ -239,6 +245,9 @@ class LaboratorioDashboardService {
                     { key: 'liberado', label: 'Liberado', quantidade: contagemStatus.liberado, color: '#10b981' },
                     { key: 'cancelado', label: 'Cancelado', quantidade: contagemStatus.cancelado, color: '#64748b' }
                 ];
+                if (RECOLETA_ENABLED) {
+                    rawStatusList.splice(1, 0, { key: 'aguardando_recoleta', label: 'Aguardando recoleta', quantidade: contagemStatus.aguardando_recoleta, color: '#d97706', alert: true });
+                }
                 if (contagemStatus.nao_classificado > 0) {
                     rawStatusList.push({ key: 'nao_classificado', label: 'Não classificado', quantidade: contagemStatus.nao_classificado, color: '#94a3b8' });
                 }
@@ -336,7 +345,31 @@ class LaboratorioDashboardService {
             // 8. INDICADORES OPERACIONAIS
             // =========================================================
 
-            // 8.1 Tempo médio até coleta
+            // 8.0 Recoletas: contagem agregada no servidor, sem dados de pacientes.
+            // Quando ativa, a média da primeira coleta utiliza o histórico da tentativa 1.
+            if (RECOLETA_ENABLED) {
+                resultData.indicadoresOperacionais.recoletasPendentes = null;
+                resultData.indicadoresOperacionais.recoletasRealizadasHoje = null;
+                try {
+                    const { data: summary, error } = await supabase.rpc('rpc_lab_dashboard_recollection_summary', {
+                        p_tenant_id: tenantId, p_reference_date: localDateStr
+                    });
+                    if (error) throw error;
+                    if (!Number.isSafeInteger(summary?.pending) || summary.pending < 0 ||
+                        !Number.isSafeInteger(summary?.collected_on_date) || summary.collected_on_date < 0 ||
+                        !(summary.initial_collection_avg_minutes === null || (Number.isFinite(summary.initial_collection_avg_minutes) && summary.initial_collection_avg_minutes >= 0))) {
+                        throw new Error('Resumo de recoletas inválido.');
+                    }
+                    resultData.indicadoresOperacionais.recoletasPendentes = summary.pending;
+                    resultData.indicadoresOperacionais.recoletasRealizadasHoje = summary.collected_on_date;
+                    resultData.indicadoresOperacionais.tempoMedioColeta = summary.initial_collection_avg_minutes;
+                    resultData.indicadoresOperacionais.tempoMedioColetaFormatted = formatDurationMinutes(summary.initial_collection_avg_minutes);
+                } catch (errRecoleta) {
+                    console.error('[LaboratorioDashboardService] Resumo de recoletas indisponível:', errRecoleta);
+                }
+            }
+
+            // 8.1 Tempo médio até coleta (fluxo original quando a flag está desligada)
             // Universo: atendimentos do dia local com attendance_date e attendance_time válidos.
             // Para cada atendimento, encontrar a coleta mais antiga válida entre seus exames.
             // Média por atendimento (soma / total atendimentos com coleta).
@@ -374,7 +407,7 @@ class LaboratorioDashboardService {
                 }
             });
 
-            if (atendimentosComColetaValida > 0) {
+            if (!RECOLETA_ENABLED && atendimentosComColetaValida > 0) {
                 const avgColetaMin = totalColetaDiffMinutes / atendimentosComColetaValida;
                 resultData.indicadoresOperacionais.tempoMedioColeta = avgColetaMin;
                 resultData.indicadoresOperacionais.tempoMedioColetaFormatted = formatDurationMinutes(avgColetaMin);
@@ -501,7 +534,8 @@ class LaboratorioDashboardService {
 
                         const r = urgResultsMap[key];
                         // Considerado pendente se: sem resultado, PENDENTE, DIGITADO ou CONFERIDO
-                        if (!r || r.status === 'PENDENTE' || r.status === 'DIGITADO' || r.status === 'CONFERIDO') {
+                        if (!r || r.status === 'PENDENTE' || r.status === 'DIGITADO' || r.status === 'CONFERIDO' ||
+                            (RECOLETA_ENABLED && r.status === 'AGUARDANDO_RECOLETA')) {
                             pendingUrgentCount++;
                         }
                     });
