@@ -64,7 +64,8 @@ export const ROLES_CAN_CLOSE_RECOLETA = new Set([
     'ADMIN',
     'GESTOR',
     'ADMINISTRADOR',
-    'BIOMEDICO'
+    'BIOMEDICO',
+    'RECEPCAO'
 ]);
 
 function normalizeRecoletaRecord(rawItem) {
