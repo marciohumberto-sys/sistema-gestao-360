@@ -181,6 +181,61 @@ const PlanejamentoEstrategico = () => {
     // Estatísticas da Linha do Tempo baseada nos OBJETIVOS, conforme regra da Sec. de Planejamento
     const timelineAndYearStats = useMemo(() => {
         const statsByYear = {};
+        const objetivosSemDataInicio = [];
+        const processedObjectives = [];
+        const seenObjectiveIds = new Set();
+
+        allObjectives.forEach(obj => {
+            if (!obj?.id || seenObjectiveIds.has(obj.id)) return;
+            seenObjectiveIds.add(obj.id);
+
+            // Deduplicar ações vinculadas ao objetivo (vindas de planning_action_objectives: principais e relacionados)
+            const uniqueActionsMap = new Map();
+            (obj.acoes || []).forEach(a => {
+                if (a?.id && !uniqueActionsMap.has(a.id)) {
+                    uniqueActionsMap.set(a.id, a);
+                }
+            });
+            let acoesValidas = Array.from(uniqueActionsMap.values());
+
+            if (filters.secretariaId && filters.secretariaId !== 'todas') {
+                if (filters.secretariaId === 'todas_minhas' && Array.isArray(filters.allowedSecretariatIds)) {
+                    acoesValidas = acoesValidas.filter(a => filters.allowedSecretariatIds.includes(a.secretariat_id));
+                } else {
+                    acoesValidas = acoesValidas.filter(a => a.secretariat_id === filters.secretariaId);
+                }
+            }
+
+            if (filters.secretariaId && filters.secretariaId !== 'todas' && acoesValidas.length === 0) {
+                return;
+            }
+
+            // Regra oficial: sem restrição de status da ação (inclui NAO_INICIADA);
+            // na evolução histórica usa apenas start_date existentes (sem substituir por created_at).
+            const actionsWithStartDate = acoesValidas.filter(a => getYear(a.start_date) !== null);
+
+            let startYear = null;
+            if (actionsWithStartDate.length > 0) {
+                startYear = Math.min(...actionsWithStartDate.map(a => getYear(a.start_date)));
+                if (startYear <= 2024) {
+                    startYear = 2025;
+                }
+            } else if (acoesValidas.length > 0) {
+                objetivosSemDataInicio.push({ id: obj.id, title: obj.title || obj.id });
+            }
+
+            processedObjectives.push({
+                id: obj.id,
+                startYear
+            });
+        });
+
+        if (objetivosSemDataInicio.length > 0) {
+            console.warn(
+                `[Planejamento][PlanoEstrategico] ${objetivosSemDataInicio.length} objetivo(s) com ação vinculada não possuem start_date válida para posicionamento na linha do tempo:`,
+                objetivosSemDataInicio
+            );
+        }
 
         TIMELINE_YEARS.forEach(yr => {
             let emAndamento = 0;
@@ -189,36 +244,8 @@ const PlanejamentoEstrategico = () => {
             let naoConcluidas = 0;
             let iniciadasNoAno = 0;
 
-            allObjectives.forEach(obj => {
-                const acoes = obj.acoes || [];
-                
-                let acoesValidas = acoes.filter(a => a.objective_id === obj.id);
-
-                if (filters.secretariaId && filters.secretariaId !== 'todas') {
-                    if (filters.secretariaId === 'todas_minhas' && Array.isArray(filters.allowedSecretariatIds)) {
-                        acoesValidas = acoesValidas.filter(a => filters.allowedSecretariatIds.includes(a.secretariat_id));
-                    } else {
-                        acoesValidas = acoesValidas.filter(a => a.secretariat_id === filters.secretariaId);
-                    }
-                }
-                
-                if (filters.secretariaId && filters.secretariaId !== 'todas' && acoesValidas.length === 0) {
-                    return; 
-                }
-
-                const startedActions = acoesValidas.filter(a => a.status !== 'NAO_INICIADA' && getYear(a.start_date) !== null);
-
-                if (startedActions.length === 0) {
-                    naoIniciadas++;
-                    return;
-                }
-
-                let startYear = Math.min(...startedActions.map(a => getYear(a.start_date)));
-                if (startYear === 2024) {
-                    startYear = 2025;
-                }
-
-                if (yr < startYear) {
+            processedObjectives.forEach(({ startYear }) => {
+                if (startYear === null || yr < startYear) {
                     naoIniciadas++;
                 } else if (yr === startYear) {
                     iniciadasNoAno++;
@@ -258,6 +285,7 @@ const PlanejamentoEstrategico = () => {
                 naoConcluidas,
                 previstasTermino: 0,
                 iniciadasNoAno,
+                semDataInicioCount: objetivosSemDataInicio.length,
                 active: (emAndamento > 0 || concluidas > 0 || iniciadasNoAno > 0 || naoConcluidas > 0),
                 badges
             };
@@ -763,6 +791,11 @@ const PlanejamentoEstrategico = () => {
                         })}
                     </div>
                 </div>
+                {selectedYearMetrics.semDataInicioCount > 0 && (
+                    <div style={{ marginTop: '0.75rem', fontSize: '0.75rem', color: '#b45309', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '6px', padding: '6px 10px' }}>
+                        Atenção: {selectedYearMetrics.semDataInicioCount} {selectedYearMetrics.semDataInicioCount === 1 ? 'objetivo vinculado não possui' : 'objetivos vinculados não possuem'} data de início válida nas ações para posicionamento histórico na linha do tempo.
+                    </div>
+                )}
             </div>
 
             {/* Painel Inferior: Gráfico Anual de Distribuição + Ações em Destaque */}

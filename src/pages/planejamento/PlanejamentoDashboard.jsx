@@ -165,7 +165,7 @@ const PlanejamentoDashboard = () => {
             {/* Linha 1: Gráficos Principais */}
             <div className="dashboard-row">
                 <div className="col-span-8">
-                    <ExecucaoChart data={dashboardData.execucao} />
+                    <ExecucaoChart data={dashboardData.execucao} situacaoAtual={dashboardData.situacaoAtual} />
                 </div>
                 <div className="col-span-4">
                     <EixoChart data={dashboardData.distribuicaoEixos} />

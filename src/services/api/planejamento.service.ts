@@ -11,6 +11,8 @@ class PlanejamentoService {
             { data: updates, error: errUpdates },
             { data: issues, error: errIssues },
             { data: axes, error: errAxes },
+            { data: objectives, error: errObjectives },
+            { data: actionObjectives, error: errActObjs },
             { data: secretariats, error: errSecs },
             { data: actionSecretariats, error: errActSecs }
         ] = await Promise.all([
@@ -18,22 +20,28 @@ class PlanejamentoService {
             supabase.from('planning_action_updates').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false }),
             supabase.from('planning_action_issues').select('*').eq('tenant_id', tenantId),
             supabase.from('planning_axes').select('*').eq('tenant_id', tenantId).order('display_order', { ascending: true }),
+            supabase.from('planning_objectives').select('*').eq('tenant_id', tenantId).eq('is_active', true).order('display_order', { ascending: true }),
+            supabase.from('planning_action_objectives').select('*'),
             supabase.from('secretariats').select('*').eq('tenant_id', tenantId),
             supabase.from('planning_action_secretariats').select('*').eq('tenant_id', tenantId)
         ]);
 
-        if (errActions) { console.error('Erro ações:', errActions); throw errActions; }
-        if (errUpdates) { console.error('Erro updates:', errUpdates); throw errUpdates; }
-        if (errIssues)  { console.error('Erro issues:', errIssues);  throw errIssues;  }
-        if (errAxes)    { console.error('Erro axes:', errAxes);      throw errAxes;    }
-        if (errSecs)    { console.error('Erro secs:', errSecs);      throw errSecs;    }
-        if (errActSecs) { console.error('Erro action_secretariats:', errActSecs); }
+        if (errActions)    { console.error('Erro ações:', errActions);             throw errActions;    }
+        if (errUpdates)    { console.error('Erro updates:', errUpdates);           throw errUpdates;    }
+        if (errIssues)     { console.error('Erro issues:', errIssues);             throw errIssues;     }
+        if (errAxes)       { console.error('Erro axes:', errAxes);                 throw errAxes;       }
+        if (errObjectives) { console.error('Erro objectives:', errObjectives);     throw errObjectives; }
+        if (errActObjs)    { console.error('Erro action_objectives:', errActObjs); }
+        if (errSecs)       { console.error('Erro secs:', errSecs);                 throw errSecs;       }
+        if (errActSecs)    { console.error('Erro action_secretariats:', errActSecs); }
 
         return {
             actions: actions || [],
             updates: updates || [],
             issues: issues || [],
             axes: axes || [],
+            objectives: objectives || [],
+            actionObjectives: actionObjectives || [],
             secretariats: secretariats || [],
             actionSecretariats: actionSecretariats || []
         };
@@ -42,24 +50,21 @@ class PlanejamentoService {
     computeDashboardData(rawData: any, filters?: any) {
         if (!rawData) return null;
 
-        const { actions, updates, issues, axes, secretariats, actionSecretariats } = rawData;
+        const { actions, updates, issues, axes, objectives, actionObjectives, secretariats, actionSecretariats } = rawData;
 
-        // Apply filters
-        let filteredActions = actions;
-
-        if (filters?.eixoId && filters.eixoId !== 'todos') {
-            filteredActions = filteredActions.filter((a: any) => a.axis_id === filters.eixoId);
-        }
+        // Apply filters (secretaria e período comuns; filtro de eixo aplicado às ações dos widgets
+        // operacionais e aos objetivos ativos do eixo para manter paridade com o Plano Estratégico)
+        let actionsByScopeAndPeriod = actions || [];
 
         if (filters?.secretariaId && filters.secretariaId !== 'todas') {
             if (filters.secretariaId === 'todas_minhas' && Array.isArray(filters.allowedSecretariatIds)) {
-                filteredActions = filteredActions.filter((a: any) => {
+                actionsByScopeAndPeriod = actionsByScopeAndPeriod.filter((a: any) => {
                     const isMain = filters.allowedSecretariatIds.includes(a.secretariat_id);
                     const isParticipant = actionSecretariats.some((as: any) => as.action_id === a.id && filters.allowedSecretariatIds.includes(as.secretariat_id));
                     return isMain || isParticipant;
                 });
             } else {
-                filteredActions = filteredActions.filter((a: any) => {
+                actionsByScopeAndPeriod = actionsByScopeAndPeriod.filter((a: any) => {
                     const isMain = a.secretariat_id === filters.secretariaId;
                     const isParticipant = actionSecretariats.some((as: any) => as.action_id === a.id && as.secretariat_id === filters.secretariaId);
                     return isMain || isParticipant;
@@ -90,7 +95,7 @@ class PlanejamentoService {
                 endDate = new Date(today.getFullYear(), 11, 31, 23, 59, 59);
             }
 
-            filteredActions = filteredActions.filter((a: any) => {
+            actionsByScopeAndPeriod = actionsByScopeAndPeriod.filter((a: any) => {
                 const rawDate = a.due_date || a.completion_date || a.created_at;
                 if (!rawDate) return true; // fallback
                 const actionDate = new Date(rawDate);
@@ -98,11 +103,18 @@ class PlanejamentoService {
             });
         }
 
-        const safeActions      = filteredActions;
-        const safeUpdates      = updates;
-        const safeIssues       = issues;
-        const safeAxes         = axes;
-        const safeSecretariats = secretariats;
+        let filteredActions = actionsByScopeAndPeriod;
+        if (filters?.eixoId && filters.eixoId !== 'todos') {
+            filteredActions = filteredActions.filter((a: any) => a.axis_id === filters.eixoId);
+        }
+
+        const safeActions          = filteredActions;
+        const safeUpdates          = updates;
+        const safeIssues           = issues;
+        const safeAxes             = axes || [];
+        const safeObjectives       = objectives || [];
+        const safeActionObjectives = actionObjectives || [];
+        const safeSecretariats     = secretariats;
 
         // ── 1. Pré-processar issues (entraves ativos: tudo exceto RESOLVIDO) ──
         const openIssues = safeIssues.filter(i => i.status !== 'RESOLVIDO');
@@ -166,10 +178,14 @@ class PlanejamentoService {
         };
 
         // ── 4. Evolução dos Objetivos (acumulado por semestre/ano) ────────────
-        // Regra: deduplicar por objective_id; objetivo iniciado = possui ação
-        // com status !== 'NAO_INICIADA' e start_date preenchida.
-        // Se a primeira ação válida do objetivo for de 2024, considera 2025.
-        // Não usa planning_action_objectives. Não conta ações sem objective_id.
+        // Regra oficial validada com a Secretaria de Planejamento:
+        // - Fonte de vínculos: planning_action_objectives (objetivos principais e relacionados).
+        // - Universo: somente objetivos ativos (de eixos ativos) e ações do tenant/módulo permitidas.
+        // - Deduplicação estrita por objective_id.
+        // - Objetivo iniciado: possui pelo menos 1 ação vinculada, independentemente do status
+        //   da ação (inclusive NAO_INICIADA).
+        // - Série histórica: usa apenas start_date existentes (se menor ano <= 2024, considera 2025),
+        //   sem substituir automaticamente por created_at.
         const parseDateToTimestamp = (dateVal: any): number | null => {
             if (!dateVal) return null;
             if (typeof dateVal === 'string') {
@@ -199,48 +215,109 @@ class PlanejamentoService {
             { name: '2028',    endTimestamp: new Date(2028, 11, 31, 23, 59, 59, 999).getTime() },
         ];
 
-        // Agrupar ações por objective_id (excluindo ações sem objective_id)
-        const objetivosMap = new Map<string, any[]>();
-        safeActions.forEach((action: any) => {
-            if (!action.objective_id) return;
-            if (!objetivosMap.has(action.objective_id)) {
-                objetivosMap.set(action.objective_id, []);
+        // Eixos ativos do tenant
+        const activeAxisIds = new Set<string>(
+            safeAxes
+                .filter((ax: any) => ax?.id && ax.is_active !== false)
+                .map((ax: any) => ax.id)
+        );
+
+        // Objetivos ativos deduplicados por ID (respeitando filtro de eixo quando selecionado)
+        const scopedObjectivesMap = new Map<string, any>();
+        safeObjectives.forEach((obj: any) => {
+            if (!obj?.id || obj.is_active === false) return;
+            if (activeAxisIds.size > 0 && !activeAxisIds.has(obj.axis_id)) return;
+            if (filters?.eixoId && filters.eixoId !== 'todos' && obj.axis_id !== filters.eixoId) return;
+            if (!scopedObjectivesMap.has(obj.id)) {
+                scopedObjectivesMap.set(obj.id, obj);
             }
-            objetivosMap.get(action.objective_id)!.push(action);
         });
 
-        // Total oficial do plano validado com a Secretaria de Planejamento.
-        // objetivosMap.size conta apenas objetivos com ações vinculadas,
-        // mas o plano possui 221 objetivos no total. O total oficial é a base de
-        // referência para naoIniciadas e para o total exibido no gráfico.
-        const TOTAL_OFICIAL_PLANO = 221;
+        // Ações elegíveis do tenant e módulo (já filtradas por permissões/secretaria e período)
+        const eligibleActionsMap = new Map<string, any>();
+        actionsByScopeAndPeriod.forEach((action: any) => {
+            if (action?.id) {
+                eligibleActionsMap.set(action.id, action);
+            }
+        });
 
-        // Para cada objetivo com ações, calcular startTs (primeira ação válida).
+        // Agrupar ações vinculadas por objective_id via planning_action_objectives
+        // (inclui principais e relacionados; deduplica por objective_id e por action_id)
+        const objetivosActionsMap = new Map<string, Map<string, any>>();
+        safeActionObjectives.forEach((link: any) => {
+            const objId = link?.objective_id;
+            const actId = link?.action_id;
+            if (!objId || !actId) return;
+            if (!scopedObjectivesMap.has(objId)) return;
+
+            const action = eligibleActionsMap.get(actId);
+            if (!action) return;
+
+            if (!objetivosActionsMap.has(objId)) {
+                objetivosActionsMap.set(objId, new Map<string, any>());
+            }
+            objetivosActionsMap.get(objId)!.set(actId, action);
+        });
+
+        // Total dinâmico de objetivos ativos no escopo selecionado
+        const totalObjetivosPlano = scopedObjectivesMap.size;
+
+        const objetivosSemDataInicio: Array<{ id: string; title: string }> = [];
+
+        // Para cada objetivo com ações vinculadas, calcular startTs a partir das start_date válidas
+        // (sem restrição de status da ação e sem substituir por created_at).
         // Regra validada com a Secretaria: ações concluídas NÃO representam
         // objetivo concluído. A série "concluídos" permanece 0 em todos os períodos.
-        const objetivosInfo = Array.from(objetivosMap.entries()).map(([objId, acoes]) => {
-            const acoesValidas = acoes.filter(
-                (a: any) => a.status !== 'NAO_INICIADA' && a.start_date
-            );
+        const objetivosInfo = Array.from(objetivosActionsMap.entries()).map(([objId, acoesMap]) => {
+            const acoes = Array.from(acoesMap.values());
 
             let startTs: number | null = null;
-            if (acoesValidas.length > 0) {
-                const anos = acoesValidas
-                    .map((a: any) => ({ ts: parseDateToTimestamp(a.start_date), yr: parseDateToYear(a.start_date) }))
-                    .filter((x: any) => x.ts !== null);
-                if (anos.length > 0) {
-                    // Ajuste: se o menor ano for 2024, usar 01/01/2025
-                    const minYear = Math.min(...anos.map((x: any) => x.yr ?? 9999));
-                    if (minYear <= 2024) {
-                        startTs = new Date(2025, 0, 1, 0, 0, 0, 0).getTime();
-                    } else {
-                        startTs = Math.min(...anos.map((x: any) => x.ts as number));
-                    }
+            const datasValidas = acoes
+                .map((a: any) => ({
+                    ts: parseDateToTimestamp(a.start_date),
+                    yr: parseDateToYear(a.start_date),
+                }))
+                .filter((x: any) => x.ts !== null && x.yr !== null);
+
+            if (datasValidas.length > 0) {
+                // Ajuste: se o menor ano for <= 2024, usar 01/01/2025
+                const minYear = Math.min(...datasValidas.map((x: any) => x.yr as number));
+                if (minYear <= 2024) {
+                    startTs = new Date(2025, 0, 1, 0, 0, 0, 0).getTime();
+                } else {
+                    startTs = Math.min(...datasValidas.map((x: any) => x.ts as number));
                 }
+            } else {
+                const objMeta = scopedObjectivesMap.get(objId);
+                objetivosSemDataInicio.push({
+                    id: objId,
+                    title: objMeta?.title || objId,
+                });
             }
 
             return { objId, startTs };
         });
+
+        if (objetivosSemDataInicio.length > 0) {
+            console.warn(
+                `[Planejamento][Dashboard] ${objetivosSemDataInicio.length} objetivo(s) iniciado(s) possuem vínculo de ação sem start_date válida e não foram projetados na série semestral:`,
+                objetivosSemDataInicio
+            );
+        }
+
+        // Situação atual: mesma regra dos sete eixos do Plano Estratégico
+        // (objetivos ativos com >= 1 ação vinculada, sem depender da exibição de anos futuros)
+        const iniciadosAtual = objetivosActionsMap.size;
+        const naoIniciadosAtual = Math.max(0, totalObjetivosPlano - iniciadosAtual);
+
+        const situacaoAtual = {
+            iniciadas: iniciadosAtual,
+            concluidas: 0,
+            naoIniciadas: naoIniciadosAtual,
+            total: totalObjetivosPlano,
+            semDataInicioCount: objetivosSemDataInicio.length,
+            objetivosSemDataInicio,
+        };
 
         const execucao = EVOLUCAO_PERIODOS.map(p => {
             let iniciadasAcumuladas = 0;
@@ -252,14 +329,14 @@ class PlanejamentoService {
             });
 
             // Concluídos = 0 (validado com a Secretaria).
-            const naoIniciadasRestantes = Math.max(0, TOTAL_OFICIAL_PLANO - iniciadasAcumuladas);
+            const naoIniciadasRestantes = Math.max(0, totalObjetivosPlano - iniciadasAcumuladas);
 
             return {
                 name: p.name,
                 iniciadas: iniciadasAcumuladas,
                 concluidas: 0,
                 naoIniciadas: naoIniciadasRestantes,
-                total: TOTAL_OFICIAL_PLANO,
+                total: totalObjetivosPlano,
             };
         });
 
@@ -439,6 +516,7 @@ class PlanejamentoService {
         return {
             kpis,
             execucao,
+            situacaoAtual,
             distribuicaoEixos,
             problemasCriticos,
             acoesSemUpdate,

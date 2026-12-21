@@ -95,7 +95,7 @@ const StatRow = ({ label, value, pct, color, divider }) => (
 );
 
 // ── Componente principal ──────────────────────────────────────────────────────
-const ExecucaoChart = ({ data: execucao }) => {
+const ExecucaoChart = ({ data: execucao, situacaoAtual }) => {
     const anoAtual = new Date().getFullYear();
     const [mostrarFuturo, setMostrarFuturo] = useState(false);
 
@@ -119,8 +119,7 @@ const ExecucaoChart = ({ data: execucao }) => {
     }
 
     // Dados dinâmicos — todos vindos do cálculo/banco
-    // total é TOTAL_OFICIAL_PLANO = 221 (definido no serviço)
-    const totalObjetivos   = execucao[execucao.length - 1]?.total       ?? 0;
+    const totalObjetivos   = situacaoAtual?.total ?? execucao[execucao.length - 1]?.total ?? 0;
 
     // Filtra os anos futuros do gráfico se a opção estiver desmarcada
     const chartData = mostrarFuturo 
@@ -133,16 +132,18 @@ const ExecucaoChart = ({ data: execucao }) => {
             return true; // fallback
         });
 
-    // O painel lateral sempre mostra os dados do último período visível
+    // Último ponto visível no eixo X do gráfico (para o mini-card "Período exibido")
     const ultimoVisivel = chartData[chartData.length - 1] ?? {};
-    
-    // O ano do último ponto visível para compor os textos
     const anoUltimoVisivelMatch = ultimoVisivel.name?.match(/^(\d{4})/);
     const anoExibidoPainel = anoUltimoVisivelMatch ? anoUltimoVisivelMatch[1] : 2028;
 
-    const iniciados2028    = ultimoVisivel.iniciadas                            ?? 0;
-    const concluidos2028   = ultimoVisivel.concluidas                          ?? 0;
-    const naoIniciados2028 = ultimoVisivel.naoIniciadas                        ?? 0;
+    // Painel lateral "Situação atual": utiliza a mesma regra dos 7 eixos do Plano Estratégico,
+    // sem depender da exibição de anos futuros (checkbox "Futuro").
+    const anoSituacaoAtual  = Math.min(anoAtual, 2028);
+    const iniciados2028     = situacaoAtual?.iniciadas          ?? ultimoVisivel.iniciadas    ?? 0;
+    const concluidos2028    = situacaoAtual?.concluidas         ?? ultimoVisivel.concluidas   ?? 0;
+    const naoIniciados2028  = situacaoAtual?.naoIniciadas       ?? ultimoVisivel.naoIniciadas ?? 0;
+    const semDataInicioCount = situacaoAtual?.semDataInicioCount ?? 0;
     const pct = (val) => totalObjetivos > 0 ? (val / totalObjetivos * 100).toFixed(1) : '0.0';
 
     return (
@@ -325,7 +326,7 @@ const ExecucaoChart = ({ data: execucao }) => {
                         paddingBottom: '10px', borderBottom: '1px solid #f1f5f9', marginBottom: '2px',
                         display: 'flex', justifyContent: 'space-between', alignItems: 'center'
                     }}>
-                        <span>Situação atual ({anoExibidoPainel})</span>
+                        <span>Situação atual ({anoSituacaoAtual})</span>
                         <label style={{ fontSize: '0.65rem', color: '#64748b', fontWeight: 500, display: 'flex', alignItems: 'center', gap: '4px', cursor: 'pointer', background: '#f8fafc', padding: '2px 6px', borderRadius: '4px', border: '1px solid #e2e8f0' }}>
                             <input 
                                 type="checkbox" 
@@ -362,6 +363,11 @@ const ExecucaoChart = ({ data: execucao }) => {
                         <p style={{ margin: 0, fontSize: '0.68rem', color: '#1e40af', lineHeight: 1.5 }}>
                             A soma das situações considera o total oficial de {totalObjetivos} objetivos do Plano de Governo.
                         </p>
+                        {semDataInicioCount > 0 && (
+                            <p style={{ margin: '6px 0 0', fontSize: '0.66rem', color: '#b45309', lineHeight: 1.45 }}>
+                                Atenção: {semDataInicioCount} {semDataInicioCount === 1 ? 'objetivo vinculado não possui' : 'objetivos vinculados não possuem'} data de início válida nas ações e não {semDataInicioCount === 1 ? 'consta' : 'constam'} nos pontos semestrais.
+                            </p>
+                        )}
                     </div>
                 </div>
             </div>
