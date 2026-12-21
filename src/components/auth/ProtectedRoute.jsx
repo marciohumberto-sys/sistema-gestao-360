@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import { Navigate, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { getPostLoginRedirectPath } from '../../utils/authUtils';
+import { canAccessLaboratorio } from '../../utils/laboratorioAcl';
 import { WifiOff, RefreshCw, LogOut } from 'lucide-react';
 import AlterarSenhaObrigatoria from '../../pages/auth/AlterarSenhaObrigatoria';
 
@@ -18,6 +19,54 @@ const ProtectedRoute = ({ module, children }) => {
         initialLoadDone.current = true;
     }
 
+    // Guarda exclusiva do módulo LABORATORIO: garante que o perfil resolvido pertence
+    // à sessão (authUser.id) e ao tenant (tenantLink.tenant_id) atuais, inclusive em troca de usuário.
+    const labResolvedContextRef = useRef({ userId: null, tenantId: null, role: null });
+    const labTenantLinkOwnerRef = useRef({ userId: null, linkRef: null });
+
+    if (module === 'LABORATORIO') {
+        if (!isAuthenticated || !authUser?.id) {
+            labResolvedContextRef.current = { userId: null, tenantId: null, role: null };
+            labTenantLinkOwnerRef.current = { userId: null, linkRef: null };
+        } else if (!loading && tenantLink?.tenant_id) {
+            const belongsToOtherUserByField = Boolean(
+                tenantLink.user_id && tenantLink.user_id !== authUser.id
+            );
+            const belongsToOtherUserByRef = Boolean(
+                labTenantLinkOwnerRef.current.linkRef === tenantLink &&
+                labTenantLinkOwnerRef.current.userId &&
+                labTenantLinkOwnerRef.current.userId !== authUser.id
+            );
+            const normalizedRole = typeof tenantLink.role === 'string' && tenantLink.role.trim()
+                ? tenantLink.role.trim().toUpperCase()
+                : (isSuperAdmin ? 'SUPERADMIN' : '');
+
+            if (!belongsToOtherUserByField && !belongsToOtherUserByRef && normalizedRole) {
+                labTenantLinkOwnerRef.current = { userId: authUser.id, linkRef: tenantLink };
+                labResolvedContextRef.current = {
+                    userId: authUser.id,
+                    tenantId: String(tenantLink.tenant_id).trim(),
+                    role: normalizedRole
+                };
+            }
+        }
+    }
+
+    const isLabContextMatchesCurrent = module === 'LABORATORIO' && Boolean(
+        isAuthenticated &&
+        authUser?.id &&
+        tenantLink?.tenant_id &&
+        (!tenantLink.user_id || tenantLink.user_id === authUser.id) &&
+        !(
+            labTenantLinkOwnerRef.current.linkRef === tenantLink &&
+            labTenantLinkOwnerRef.current.userId &&
+            labTenantLinkOwnerRef.current.userId !== authUser.id
+        ) &&
+        labResolvedContextRef.current.userId === authUser.id &&
+        labResolvedContextRef.current.tenantId === String(tenantLink.tenant_id).trim() &&
+        Boolean(labResolvedContextRef.current.role)
+    );
+
     const handleRetry = async () => {
         setRetrying(true);
         try {
@@ -31,6 +80,18 @@ const ProtectedRoute = ({ module, children }) => {
 
     // Apenas exibe o splash ANTES de qualquer dado de sessão estar disponível
     if (loading && !initialLoadDone.current) {
+        return (
+            <div style={{ height: '100vh', width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', background: '#f8fafc', gap: '16px' }}>
+                <div style={{ width: '40px', height: '40px', border: '3px solid rgba(0, 150, 125, 0.1)', borderTopColor: '#00967d', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }} />
+                <span style={{ fontSize: '14px', fontWeight: 600, color: '#64748b', letterSpacing: '0.02em' }}>
+                    Autenticando...
+                </span>
+                <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
+            </div>
+        );
+    }
+
+    if (module === 'LABORATORIO' && loading && !networkError && !isLabContextMatchesCurrent) {
         return (
             <div style={{ height: '100vh', width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', background: '#f8fafc', gap: '16px' }}>
                 <div style={{ width: '40px', height: '40px', border: '3px solid rgba(0, 150, 125, 0.1)', borderTopColor: '#00967d', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }} />
@@ -139,6 +200,19 @@ const ProtectedRoute = ({ module, children }) => {
         if (!accessibleModules.includes(module)) {
              const redirectPath = getPostLoginRedirectPath(tenantLink, isSuperAdmin, accessibleModules);
              return <Navigate to={redirectPath} replace />;
+        }
+    }
+
+    if (module === 'LABORATORIO') {
+        if (!isLabContextMatchesCurrent) {
+            return <Navigate to="/acesso-negado" replace />;
+        }
+        const resolvedLabRole = typeof tenantLink?.role === 'string' && tenantLink.role.trim()
+            ? tenantLink.role.trim().toUpperCase()
+            : labResolvedContextRef.current.role;
+
+        if (resolvedLabRole === 'CONSULTA_UNIDADE' && !canAccessLaboratorio(resolvedLabRole, location.pathname)) {
+            return <Navigate to="/laboratorio/dashboard" replace />;
         }
     }
 

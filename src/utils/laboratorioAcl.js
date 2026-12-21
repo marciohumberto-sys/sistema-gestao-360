@@ -89,12 +89,13 @@ export const canAccessLaboratorio = (role, featurePath) => {
     }
 
     if (role === 'CONSULTA_UNIDADE') {
+        const normalizedPath = String(featurePath).split(/[?#]/)[0].replace(/\/+$/, '');
         const allowedPaths = [
             '/laboratorio/dashboard',
             '/laboratorio/laudos',
             '/laboratorio/relatorios'
         ];
-        return allowedPaths.some(p => featurePath.startsWith(p));
+        return allowedPaths.includes(normalizedPath);
     }
 
     return false;
