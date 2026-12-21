@@ -22,10 +22,12 @@ const SECTOR_COLORS = [
     '#0ea5e9', '#8b5cf6', '#10b981', '#f59e0b', '#ec4899', '#64748b', '#3b82f6', '#ef4444'
 ];
 
-const LaboratorioDashboardContent = ({ tenantId = null }) => {
+const LaboratorioDashboardContent = ({ tenantId = null, isConsultaUnidade = false }) => {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(false);
     const [data, setData] = useState({
+        origin: null,
+        referenceDate: null,
         cards: {
             pacientesHoje: 0,
             examesHoje: 0,
@@ -39,7 +41,9 @@ const LaboratorioDashboardContent = ({ tenantId = null }) => {
             tempoMedioColetaFormatted: '—',
             tempoMedioLiberacaoFormatted: '—',
             examesUrgentesPendentes: 0,
-            tempoMedioConferenciaFormatted: '—'
+            tempoMedioConferenciaFormatted: '—',
+            recoletasPendentes: null,
+            recoletasRealizadasHoje: null
         },
         atividadesRecentes: [],
         atividadesError: false
@@ -49,7 +53,9 @@ const LaboratorioDashboardContent = ({ tenantId = null }) => {
         try {
             setLoading(true);
             setError(false);
-            const res = await laboratorioDashboardService.fetchLaboratorioDashboardData(tenantId);
+            const res = isConsultaUnidade
+                ? await laboratorioDashboardService.fetchLaboratorioDashboardConsultationData(tenantId)
+                : await laboratorioDashboardService.fetchLaboratorioDashboardData(tenantId);
             setData(res);
         } catch (err) {
             console.error(err);
@@ -78,12 +84,16 @@ const LaboratorioDashboardContent = ({ tenantId = null }) => {
         );
     }
 
+    const dashboardTitle = isConsultaUnidade && data?.origin
+        ? `Dashboard — Laboratório — ${data.origin}`
+        : 'Dashboard — Laboratório';
+
     if (loading) {
         return (
             <div className="lab-dashboard-container" style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
                 <header className="lab-header">
                     <div>
-                        <h1 className="lab-title">Dashboard — Laboratório</h1>
+                        <h1 className="lab-title">{dashboardTitle}</h1>
                         <p className="lab-subtitle">Visão geral da operação e fluxo de exames</p>
                     </div>
                 </header>
@@ -104,7 +114,12 @@ const LaboratorioDashboardContent = ({ tenantId = null }) => {
         { label: 'Taxa de liberação', value: `${cards.taxaLiberacaoHoje}%`, icon: Activity, color: '#ec4899', trendText: 'dos exames solicitados hoje' },
     ];
 
-    const indicadoresOp = [
+    const recoletaIndicadores = [
+        { label: 'Recoletas pendentes', val: indicadoresOperacionais?.recoletasPendentes ?? '—', subtitle: indicadoresOperacionais?.recoletasPendentes == null ? 'Indicador indisponível' : 'Todas as datas', icon: RefreshCw, color: '#d97706' },
+        { label: 'Recoletas realizadas hoje', val: indicadoresOperacionais?.recoletasRealizadasHoje ?? '—', subtitle: indicadoresOperacionais?.recoletasRealizadasHoje == null ? 'Indicador indisponível' : 'Tentativas coletadas hoje', icon: CheckCircle2, color: '#059669' }
+    ];
+
+    const indicadoresInternos = [
         { 
             label: 'Tempo médio até coleta', 
             val: indicadoresOperacionais?.tempoMedioColetaFormatted || '—', 
@@ -135,18 +150,15 @@ const LaboratorioDashboardContent = ({ tenantId = null }) => {
         },
     ];
 
-    if (RECOLETA_ENABLED) {
-        indicadoresOp.push(
-            { label: 'Recoletas pendentes', val: indicadoresOperacionais?.recoletasPendentes ?? '—', subtitle: indicadoresOperacionais?.recoletasPendentes == null ? 'Indicador indisponível' : 'Todas as datas', icon: RefreshCw, color: '#d97706' },
-            { label: 'Recoletas realizadas hoje', val: indicadoresOperacionais?.recoletasRealizadasHoje ?? '—', subtitle: indicadoresOperacionais?.recoletasRealizadasHoje == null ? 'Indicador indisponível' : 'Tentativas coletadas hoje', icon: CheckCircle2, color: '#059669' }
-        );
-    }
+    const indicadoresOp = isConsultaUnidade
+        ? recoletaIndicadores
+        : (RECOLETA_ENABLED ? [...indicadoresInternos, ...recoletaIndicadores] : indicadoresInternos);
 
     return (
         <div className="lab-dashboard-container">
             <header className="lab-header">
                 <div>
-                    <h1 className="lab-title">Dashboard — Laboratório</h1>
+                    <h1 className="lab-title">{dashboardTitle}</h1>
                     <p className="lab-subtitle">Visão geral da operação e fluxo de exames</p>
                 </div>
             </header>
@@ -251,62 +263,64 @@ const LaboratorioDashboardContent = ({ tenantId = null }) => {
             </div>
 
             {/* Bottom Section */}
-            <div className="lab-secondary-grid">
+            <div className="lab-secondary-grid" style={isConsultaUnidade ? { gridTemplateColumns: '1fr' } : undefined}>
                 
                 {/* Atividades Recentes (Timeline) */}
-                <div className="lab-panel">
-                    <div className="lab-panel-header">
-                        <div className="lab-panel-header-titles">
-                            <h3 className="lab-panel-title">
-                                <Activity size={20} color="#8b5cf6" />
-                                Atividades Recentes
-                            </h3>
-                            <span className="lab-panel-subtitle">Últimas 24 horas · 5 mais recentes</span>
+                {!isConsultaUnidade && (
+                    <div className="lab-panel">
+                        <div className="lab-panel-header">
+                            <div className="lab-panel-header-titles">
+                                <h3 className="lab-panel-title">
+                                    <Activity size={20} color="#8b5cf6" />
+                                    Atividades Recentes
+                                </h3>
+                                <span className="lab-panel-subtitle">Últimas 24 horas · 5 mais recentes</span>
+                            </div>
                         </div>
-                    </div>
-                    {atividadesError ? (
-                        <div className="lab-empty-state">
-                            <span style={{ fontSize: '14px', color: '#ef4444' }}>Não foi possível carregar as atividades recentes.</span>
-                        </div>
-                    ) : !atividadesRecentes || atividadesRecentes.length === 0 ? (
-                        <div className="lab-empty-state">
-                            <span style={{ fontSize: '14px', color: '#64748b' }}>Nenhuma atividade registrada nas últimas 24 horas.</span>
-                        </div>
-                    ) : (
-                        <div className="lab-timeline">
-                            {atividadesRecentes.slice(0, 5).map(ativ => {
-                                let iconColor = '#8b5cf6';
-                                let iconBg = '#8b5cf615';
-                                let IconComp = FileEdit;
-                                if (ativ.type === 'CONFERIDO') {
-                                    iconColor = '#0ea5e9';
-                                    iconBg = '#0ea5e915';
-                                    IconComp = ClipboardCheck;
-                                } else if (ativ.type === 'LIBERADO') {
-                                    iconColor = '#10b981';
-                                    iconBg = '#10b98115';
-                                    IconComp = CheckCircle2;
-                                }
-                                return (
-                                    <div key={ativ.id} className="lab-timeline-item">
-                                        <div className="lab-timeline-icon" style={{ backgroundColor: iconBg, color: iconColor }}>
-                                            <IconComp size={16} strokeWidth={2.5} />
-                                        </div>
-                                        <div className="lab-timeline-content">
-                                            <div className="lab-timeline-header">
-                                                <span className="lab-timeline-title">{ativ.title}</span>
-                                                <span className="lab-timeline-time" title={ativ.timestamp ? new Date(ativ.timestamp).toLocaleString('pt-BR') : ''}>
-                                                    {ativ.relativeTime}
-                                                </span>
+                        {atividadesError ? (
+                            <div className="lab-empty-state">
+                                <span style={{ fontSize: '14px', color: '#ef4444' }}>Não foi possível carregar as atividades recentes.</span>
+                            </div>
+                        ) : !atividadesRecentes || atividadesRecentes.length === 0 ? (
+                            <div className="lab-empty-state">
+                                <span style={{ fontSize: '14px', color: '#64748b' }}>Nenhuma atividade registrada nas últimas 24 horas.</span>
+                            </div>
+                        ) : (
+                            <div className="lab-timeline">
+                                {atividadesRecentes.slice(0, 5).map(ativ => {
+                                    let iconColor = '#8b5cf6';
+                                    let iconBg = '#8b5cf615';
+                                    let IconComp = FileEdit;
+                                    if (ativ.type === 'CONFERIDO') {
+                                        iconColor = '#0ea5e9';
+                                        iconBg = '#0ea5e915';
+                                        IconComp = ClipboardCheck;
+                                    } else if (ativ.type === 'LIBERADO') {
+                                        iconColor = '#10b981';
+                                        iconBg = '#10b98115';
+                                        IconComp = CheckCircle2;
+                                    }
+                                    return (
+                                        <div key={ativ.id} className="lab-timeline-item">
+                                            <div className="lab-timeline-icon" style={{ backgroundColor: iconBg, color: iconColor }}>
+                                                <IconComp size={16} strokeWidth={2.5} />
                                             </div>
-                                            <span className="lab-timeline-desc" title={ativ.description}>{ativ.description}</span>
+                                            <div className="lab-timeline-content">
+                                                <div className="lab-timeline-header">
+                                                    <span className="lab-timeline-title">{ativ.title}</span>
+                                                    <span className="lab-timeline-time" title={ativ.timestamp ? new Date(ativ.timestamp).toLocaleString('pt-BR') : ''}>
+                                                        {ativ.relativeTime}
+                                                    </span>
+                                                </div>
+                                                <span className="lab-timeline-desc" title={ativ.description}>{ativ.description}</span>
+                                            </div>
                                         </div>
-                                    </div>
-                                );
-                            })}
-                        </div>
-                    )}
-                </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </div>
+                )}
 
                 {/* Indicadores Operacionais */}
                 <div className="lab-panel lab-panel-indicadores">
@@ -318,7 +332,7 @@ const LaboratorioDashboardContent = ({ tenantId = null }) => {
                             </h3>
                         </div>
                     </div>
-                    <div className={`lab-indicadores-grid${RECOLETA_ENABLED ? " lab-indicadores-grid-recoleta" : ""}`}>
+                    <div className={`lab-indicadores-grid${!isConsultaUnidade && RECOLETA_ENABLED ? " lab-indicadores-grid-recoleta" : ""}`}>
                         {indicadoresOp.map((ind, idx) => {
                             const Icon = ind.icon;
                             return (
@@ -343,15 +357,22 @@ const LaboratorioDashboardContent = ({ tenantId = null }) => {
     );
 };
 
-// Com a flag ativa, os indicadores pertencem necessariamente ao tenant da sessão.
-// A chave remonta a tela ao trocar o tenant, evitando reaproveitar dados antigos.
+// Com a flag ativa ou no perfil CONSULTA_UNIDADE, os indicadores pertencem necessariamente ao tenant da sessão.
+// A chave remonta a tela ao trocar o tenant ou modo de consulta, evitando reaproveitar dados antigos.
 const LaboratorioDashboard = () => {
-    const { tenantLink, loading: authLoading } = useAuth();
-    if (!RECOLETA_ENABLED) return <LaboratorioDashboardContent />;
+    const { tenantLink, isSuperAdmin, loading: authLoading } = useAuth();
     if (authLoading) return <div className="lab-dashboard-container">Carregando indicadores...</div>;
+    const isConsultaUnidade = !isSuperAdmin && tenantLink?.role === 'CONSULTA_UNIDADE';
+    if (!isConsultaUnidade && !RECOLETA_ENABLED) return <LaboratorioDashboardContent />;
     const tenantId = tenantLink?.tenant_id;
     if (!tenantId) return <div className="lab-dashboard-container">Não foi possível identificar a unidade ativa.</div>;
-    return <LaboratorioDashboardContent key={tenantId} tenantId={tenantId} />;
+    return (
+        <LaboratorioDashboardContent
+            key={isConsultaUnidade ? `${tenantId}:consulta` : tenantId}
+            tenantId={tenantId}
+            isConsultaUnidade={isConsultaUnidade}
+        />
+    );
 };
 
 export default LaboratorioDashboard;

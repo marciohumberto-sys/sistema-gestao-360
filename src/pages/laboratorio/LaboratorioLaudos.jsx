@@ -11,6 +11,7 @@ import JSZip from 'jszip';
 import './LaboratorioConferencia.css';
 import './LaboratorioLaudos.css';
 import { laboratorioLaudosService } from '../../services/api/laboratorioLaudos.service';
+import { resolverOrigemConsulta } from '../../services/api/laboratorioConsultaUnidade.service';
 import { generateIndividualLaudoPdf } from '../../utils/laudoPdfPagination';
 import { ATTENDANCE_ORIGINS, formatAttendanceOrigin, parseHemoNumber, formatHemoResultValue, formatHemoReferenceText, resolveHemoReference, expandHemogramaMorphologyAbbreviations, formatDateTimeRecife, formatDateOnlyBR, formatTimeOnly, normalizeString, formatProtocolDisplay, buildZipPdfFileName, POSTOS_UNIDADES_ORDENADOS, TODAS_ORIGENS } from '../../utils/laboratorioHelpers';
 import {
@@ -2240,10 +2241,16 @@ const LaudoA4Page = ({ pageExamData, pageNumber, patientCode, selectedProtocol, 
     );
 };
 
-const LaboratorioLaudos = () => {
+const LaboratorioLaudosContent = ({
+    isConsultaUnidade = false,
+    consultaTenantId = null,
+    consultaOrigin = null
+}) => {
     const { tenantLink, isSuperAdmin } = useAuth();
     const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
-    const currentTenantId = tenantLink?.tenant_id || tenantLink?.id || null;
+    const currentTenantId = isConsultaUnidade
+        ? (consultaTenantId || null)
+        : (tenantLink?.tenant_id || tenantLink?.id || null);
 
     const [activeCategory, setActiveCategory] = useState(LAB_EXAM_CATEGORIES.GERAIS);
     const activeCategoryRef = useRef(LAB_EXAM_CATEGORIES.GERAIS);
@@ -2256,15 +2263,48 @@ const LaboratorioLaudos = () => {
     const emissionLockRef = useRef(false);
     const completePreviewRequestIdRef = useRef(0);
 
-    const [searchFilters, setSearchFilters] = useState({
+    const [searchFilters, setSearchFilters] = useState(() => ({
         date: '',
         patient: '',
         patientCode: '',
         protocol: '',
         status: 'LIBERADO',
-        attendance_origin: ''
-    });
-    const [activeFilters, setActiveFilters] = useState(searchFilters);
+        attendance_origin: isConsultaUnidade ? (consultaOrigin || '') : ''
+    }));
+    const [activeFilters, setActiveFilters] = useState(() => ({
+        date: '',
+        patient: '',
+        patientCode: '',
+        protocol: '',
+        status: 'LIBERADO',
+        attendance_origin: isConsultaUnidade ? (consultaOrigin || '') : ''
+    }));
+
+    const enforceEffectiveFilters = useCallback((rawFilters) => {
+        if (!isConsultaUnidade) return rawFilters;
+        return {
+            ...rawFilters,
+            status: 'LIBERADO',
+            attendance_origin: consultaOrigin
+        };
+    }, [isConsultaUnidade, consultaOrigin]);
+
+    const isExamAllowedForScope = useCallback((examRow, targetCategory) => {
+        if (!examRow || !matchesExamCategory(getExamCode(examRow), targetCategory)) return false;
+        if (!isConsultaUnidade) return true;
+        if (String(examRow.status || '').trim().toUpperCase() !== 'LIBERADO') return false;
+        if (!consultaOrigin || String(examRow.attendance_origin || '').trim() !== consultaOrigin) return false;
+        return true;
+    }, [isConsultaUnidade, consultaOrigin]);
+
+    const consultaOriginLabel = useMemo(() => {
+        if (!consultaOrigin) return '';
+        return (
+            TODAS_ORIGENS.find(o => o.value === consultaOrigin)?.label ||
+            formatAttendanceOrigin(consultaOrigin) ||
+            consultaOrigin
+        );
+    }, [consultaOrigin]);
     
     // Download em Lote (ZIP)
     const [selectedBatchExams, setSelectedBatchExams] = useState(new Set());
@@ -2415,7 +2455,7 @@ const LaboratorioLaudos = () => {
         const statusFilter = searchFilters.status;
 
         (filteredResults || []).forEach(ex => {
-            if (!matchesExamCategory(getExamCode(ex), activeCategory)) return;
+            if (!isExamAllowedForScope(ex, activeCategory)) return;
             if (!groups[ex.protocolo]) {
                 groups[ex.protocolo] = {
                     attendance_id: ex.attendance_id || ex.attendanceId || null,
@@ -2500,7 +2540,15 @@ const LaboratorioLaudos = () => {
         });
         
         return protocolsArray;
-    }, [filteredResults, searchFilters.status, activeCategory]);
+    }, [filteredResults, searchFilters.status, activeCategory, isExamAllowedForScope]);
+
+    const selectableProtocolExams = useMemo(() => {
+        if (!selectedProtocol?.exams) return [];
+        if (!isConsultaUnidade) return selectedProtocol.exams;
+        return selectedProtocol.exams.filter(
+            ex => String(ex.status || '').trim().toUpperCase() === 'LIBERADO'
+        );
+    }, [selectedProtocol?.exams, isConsultaUnidade]);
 
     // Reinicializar seleção sempre que o atendimento selecionado ou a categoria mudar
     useEffect(() => {
@@ -2510,12 +2558,12 @@ const LaboratorioLaudos = () => {
         }
         // Pré-selecionar exames imprimíveis (printsOnReport = true) estritamente da categoria ativa
         const printable = new Set(
-            selectedProtocol.exams
+            selectableProtocolExams
                 .filter(ex => ex.printsOnReport !== false && matchesExamCategory(getExamCode(ex), activeCategory))
                 .map(ex => ex.id)
         );
         setSelectedExamIds(printable);
-    }, [selectedProtocol?.protocolo, activeCategory]); // depende do protocolo e da categoria ativa
+    }, [selectedProtocol?.protocolo, activeCategory, selectableProtocolExams]); // depende do protocolo e da categoria ativa
 
     // Lista completa de todos os exames do atendimento para visualização dos chips e status
     const [attendanceAllExams, setAttendanceAllExams] = useState([]);
@@ -2526,7 +2574,7 @@ const LaboratorioLaudos = () => {
     }, [currentTenantId]);
 
     useEffect(() => {
-        if (!selectedProtocol) {
+        if (!selectedProtocol || isConsultaUnidade) {
             setAttendanceAllExams([]);
             return;
         }
@@ -2559,20 +2607,20 @@ const LaboratorioLaudos = () => {
         return () => {
             isCancelled = true;
         };
-    }, [selectedProtocol?.protocolo, selectedProtocol?.attendance_id, activeCategory, getAttendanceExamsCacheKey]);
+    }, [selectedProtocol?.protocolo, selectedProtocol?.attendance_id, activeCategory, getAttendanceExamsCacheKey, isConsultaUnidade]);
 
     const displayExams = useMemo(() => {
-        if (attendanceAllExams && attendanceAllExams.length > 0) {
+        if (!isConsultaUnidade && attendanceAllExams && attendanceAllExams.length > 0) {
             return attendanceAllExams.filter(ex => matchesExamCategory(getExamCode(ex), activeCategory));
         }
-        return (selectedProtocol?.exams || [])
+        return selectableProtocolExams
             .filter(ex => matchesExamCategory(getExamCode(ex), activeCategory))
             .map(ex => ({
                 ...ex,
-                isLiberado: ex.status === 'LIBERADO',
-                isPendente: ex.status !== 'LIBERADO'
+                isLiberado: String(ex.status || '').trim().toUpperCase() === 'LIBERADO',
+                isPendente: String(ex.status || '').trim().toUpperCase() !== 'LIBERADO'
             }));
-    }, [attendanceAllExams, selectedProtocol?.exams, activeCategory]);
+    }, [attendanceAllExams, selectableProtocolExams, activeCategory, isConsultaUnidade]);
 
     const liberadosCount = useMemo(() => {
         return displayExams.filter(e => e.isLiberado || e.status === 'LIBERADO').length;
@@ -2765,13 +2813,15 @@ const LaboratorioLaudos = () => {
 
     const loadMore = useCallback(async () => {
         if (isLoadingMore || !hasMore || loading) return;
+        if (isConsultaUnidade && (!currentTenantId || !consultaOrigin)) return;
         const targetCategory = activeCategoryRef.current;
         const requestId = searchRequestIdRef.current;
+        const effectiveFilters = enforceEffectiveFilters(activeFilters);
         try {
             setIsLoadingMore(true);
             const nextPage = page + 1;
             const { data, hasMore: more } = await laboratorioLaudosService.buscarLaudos({
-                ...activeFilters,
+                ...effectiveFilters,
                 page: nextPage,
                 categoria: targetCategory,
                 tenantId: currentTenantId
@@ -2779,7 +2829,7 @@ const LaboratorioLaudos = () => {
             if (requestId !== searchRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
                 return;
             }
-            const validData = (data || []).filter(r => matchesExamCategory(getExamCode(r), targetCategory));
+            const validData = (data || []).filter(r => isExamAllowedForScope(r, targetCategory));
             setSearchResults(prev => {
                 const safePrev = prev || [];
                 const existingIds = new Set(safePrev.map(r => r.id));
@@ -2795,7 +2845,7 @@ const LaboratorioLaudos = () => {
                 setIsLoadingMore(false);
             }
         }
-    }, [isLoadingMore, hasMore, loading, page, activeFilters, currentTenantId]);
+    }, [isLoadingMore, hasMore, loading, page, activeFilters, currentTenantId, isConsultaUnidade, consultaOrigin, enforceEffectiveFilters, isExamAllowedForScope]);
 
     useEffect(() => {
         const observer = new IntersectionObserver(
@@ -2820,10 +2870,14 @@ const LaboratorioLaudos = () => {
     }, [searchFilters]);
 
     const handleSearch = async (categoryOverride = null) => {
+        if (isConsultaUnidade && (!currentTenantId || !consultaOrigin)) {
+            return;
+        }
         const targetCategory =
             categoryOverride === LAB_EXAM_CATEGORIES.GERAIS || categoryOverride === LAB_EXAM_CATEGORIES.CITOLOGIA
                 ? categoryOverride
                 : activeCategoryRef.current;
+        const effectiveFilters = enforceEffectiveFilters(searchFilters);
         const requestId = ++searchRequestIdRef.current;
         detailRequestIdRef.current += 1;
         completePreviewRequestIdRef.current += 1;
@@ -2833,7 +2887,10 @@ const LaboratorioLaudos = () => {
             setIsLoadingMore(false);
             setPage(0);
             setHasMore(true);
-            setActiveFilters(searchFilters);
+            if (isConsultaUnidade && (searchFilters.status !== 'LIBERADO' || searchFilters.attendance_origin !== consultaOrigin)) {
+                setSearchFilters(effectiveFilters);
+            }
+            setActiveFilters(effectiveFilters);
             setSelectedBatchExams(new Set());
             setSelectedProtocol(null);
             setSelectedExam(null);
@@ -2854,7 +2911,7 @@ const LaboratorioLaudos = () => {
             completeExamDataCacheRef.current = {};
 
             const { data, hasMore: more } = await laboratorioLaudosService.buscarLaudos({
-                ...searchFilters,
+                ...effectiveFilters,
                 page: 0,
                 categoria: targetCategory,
                 tenantId: currentTenantId
@@ -2862,7 +2919,7 @@ const LaboratorioLaudos = () => {
             if (requestId !== searchRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
                 return;
             }
-            const validData = (data || []).filter(r => matchesExamCategory(getExamCode(r), targetCategory));
+            const validData = (data || []).filter(r => isExamAllowedForScope(r, targetCategory));
             setSearchResults(validData);
             setHasMore(more);
             setSelectedExam(null);
@@ -2894,7 +2951,7 @@ const LaboratorioLaudos = () => {
 
     const handleSelectExam = async (exam) => {
         const targetCategory = activeCategoryRef.current;
-        if (!exam || !matchesExamCategory(getExamCode(exam), targetCategory)) return;
+        if (!exam || !isExamAllowedForScope(exam, targetCategory)) return;
 
         const detailReqId = ++detailRequestIdRef.current;
         completePreviewRequestIdRef.current += 1;
@@ -2936,7 +2993,7 @@ const LaboratorioLaudos = () => {
     };
 
     const handleLiberar = async () => {
-        if (!canWriteLaboratorio(role)) return;
+        if (isConsultaUnidade || !canWriteLaboratorio(role)) return;
         if (!selectedExam || saving) return;
         const liberarCategory = activeCategoryRef.current;
         if (!matchesExamCategory(getExamCode(selectedExam), liberarCategory)) return;
@@ -3012,14 +3069,14 @@ const LaboratorioLaudos = () => {
     // Array derivado ordenado para o compositor de impressão (estritamente da categoria ativa)
     const selectedExamsForReport = useMemo(() => {
         if (!selectedProtocol) return [];
-        return selectedProtocol.exams.filter(
+        return selectableProtocolExams.filter(
             ex =>
                 ex.printsOnReport !== false &&
                 selectedExamIds.has(ex.id) &&
                 matchesExamCategory(getExamCode(ex), activeCategory)
         );
         // já estão ordenados pela ordenação aplicada no groupedProtocols
-    }, [selectedProtocol, selectedExamIds, activeCategory]);
+    }, [selectedProtocol, selectableProtocolExams, selectedExamIds, activeCategory]);
 
     const completePreviewExamData = useMemo(() => {
         return selectedExamsForReport
@@ -3904,6 +3961,9 @@ const LaboratorioLaudos = () => {
 
     // Handlers de seleção
     const handleToggleExamSelection = (id) => {
+        if (isConsultaUnidade && !selectableProtocolExams.some(ex => ex.id === id)) {
+            return;
+        }
         const next = new Set(selectedExamIds);
         if (next.has(id)) next.delete(id);
         else next.add(id);
@@ -3920,7 +3980,7 @@ const LaboratorioLaudos = () => {
     const handleSelectAllPrintable = () => {
         if (!selectedProtocol) return;
         const printable = new Set(
-            selectedProtocol.exams
+            selectableProtocolExams
                 .filter(ex => ex.printsOnReport !== false && matchesExamCategory(getExamCode(ex), activeCategory))
                 .map(ex => ex.id)
         );
@@ -4549,8 +4609,9 @@ const LaboratorioLaudos = () => {
             const dataFormatada = `${String(now.getDate()).padStart(2, '0')}-${String(now.getMonth() + 1).padStart(2, '0')}-${now.getFullYear()}`;
             
             let nomePostoSafe = "LAUDOS";
-            if (searchFilters.attendance_origin && searchFilters.attendance_origin !== 'todos') {
-                const orName = TODAS_ORIGENS.find(o => o.value === searchFilters.attendance_origin)?.label || searchFilters.attendance_origin;
+            const originForZip = isConsultaUnidade ? consultaOrigin : searchFilters.attendance_origin;
+            if (originForZip && originForZip !== 'todos') {
+                const orName = TODAS_ORIGENS.find(o => o.value === originForZip)?.label || originForZip;
                 nomePostoSafe = sanitizeFileName(orName);
             }
             
@@ -4703,16 +4764,44 @@ const LaboratorioLaudos = () => {
                     <div className="lab-filter-item lab-filter-group" style={{ margin: 0 }}>
                         <label>Status</label>
                         <select 
-                            value={searchFilters.status}
-                            onChange={(e) => setSearchFilters({...searchFilters, status: e.target.value})}
+                            value={isConsultaUnidade ? 'LIBERADO' : searchFilters.status}
+                            disabled={isConsultaUnidade}
+                            onChange={(e) => {
+                                if (isConsultaUnidade) return;
+                                setSearchFilters({...searchFilters, status: e.target.value});
+                            }}
                         >
-                            <option value="AGUARDANDO">Aguardando liberação</option>
-                            <option value="LIBERADO">Liberados</option>
-                            <option value="TODOS">Todos</option>
+                            {isConsultaUnidade ? (
+                                <option value="LIBERADO">Liberados</option>
+                            ) : (
+                                <>
+                                    <option value="AGUARDANDO">Aguardando liberação</option>
+                                    <option value="LIBERADO">Liberados</option>
+                                    <option value="TODOS">Todos</option>
+                                </>
+                            )}
                         </select>
                     </div>
                     <div className="lab-filter-item lab-filter-group" style={{ margin: 0 }}>
                         <label>Origem</label>
+                        {isConsultaUnidade ? (
+                            <div
+                                style={{
+                                    position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                                    cursor: 'not-allowed', border: '1px solid #cbd5e1', borderRadius: '4px', background: '#f8fafc',
+                                    outline: 'none', minHeight: '36px', padding: 0, width: '100%'
+                                }}
+                            >
+                                <input
+                                    type="text"
+                                    value={consultaOriginLabel}
+                                    readOnly
+                                    disabled
+                                    aria-label="Origem fixa da unidade"
+                                    style={{ width: '100%', border: 'none', background: 'transparent', outline: 'none', color: '#475569', padding: '0.35rem 0.6rem', fontSize: '0.85rem', cursor: 'not-allowed' }}
+                                />
+                            </div>
+                        ) : (
                         <div 
                             ref={originRef}
                             style={{ 
@@ -4828,6 +4917,7 @@ const LaboratorioLaudos = () => {
                                 </div>
                             )}
                         </div>
+                        )}
                     </div>
                     <div className="lab-filter-item lab-filter-group lab-filter-actions">
                         <label className="filter-label-spacer" aria-hidden="true">Ação</label>
@@ -4985,7 +5075,11 @@ const LaboratorioLaudos = () => {
                                                 <div className="laudos-queue-name" title={group.pacienteNome}>{group.pacienteNome}</div>
                                                 <div className="laudos-queue-meta">
                                                     <span>Cód. Paciente: {group.pacienteCode || 'N/I'}</span>
-                                                    <span>{group.exams.filter(e => e.status === 'LIBERADO').length} lib. • {Math.max(group.totalExams || 0, group.exams.length)} total</span>
+                                                    <span>
+                                                        {isConsultaUnidade
+                                                            ? `${group.exams.length} ${group.exams.length === 1 ? 'liberado' : 'liberados'}`
+                                                            : `${group.exams.filter(e => e.status === 'LIBERADO').length} lib. • ${Math.max(group.totalExams || 0, group.exams.length)} total`}
+                                                    </span>
                                                 </div>
                                                 {(() => {
                                                     const totalExams = group.exams.length;
@@ -5102,8 +5196,12 @@ const LaboratorioLaudos = () => {
                                                 {selectedExamIds.size < liberadosCount && (
                                                     <span className="laudos-summary-sub"> ({selectedExamIds.size} selecionado{selectedExamIds.size !== 1 ? 's' : ''})</span>
                                                 )}
-                                                {' '}•{' '}
-                                                <strong>{pendentesCount}</strong> {pendentesCount === 1 ? 'pendente' : 'pendentes'}
+                                                {!isConsultaUnidade && (
+                                                    <>
+                                                        {' '}•{' '}
+                                                        <strong>{pendentesCount}</strong> {pendentesCount === 1 ? 'pendente' : 'pendentes'}
+                                                    </>
+                                                )}
                                             </span>
                                         </div>
 
@@ -5231,7 +5329,7 @@ const LaboratorioLaudos = () => {
                                             </>
                                         )}
 
-                                        {statusReal === 'CONFERIDO' && canWriteLaboratorio(role) && (
+                                        {!isConsultaUnidade && statusReal === 'CONFERIDO' && canWriteLaboratorio(role) && (
                                             <button
                                                 type="button"
                                                 className="laudos-action-btn laudos-action-btn-primary"
@@ -5307,7 +5405,7 @@ const LaboratorioLaudos = () => {
                                                 {/* Linha 2: contador */}
                                                 <div className="laudos-drawer-header-row">
                                                     <span className="laudos-drawer-subtitle">
-                                                        {selectedExamIds.size} de {selectedProtocol?.exams.length ?? 0} selecionado{selectedExamIds.size !== 1 ? 's' : ''}
+                                                        {selectedExamIds.size} de {selectableProtocolExams.length} selecionado{selectedExamIds.size !== 1 ? 's' : ''}
                                                     </span>
                                                 </div>
                                                 {/* Linha 3: ações */}
@@ -5319,7 +5417,7 @@ const LaboratorioLaudos = () => {
 
                                             {/* Lista de exames */}
                                             <div className="laudos-drawer-list">
-                                                {selectedProtocol?.exams.map(ex => {
+                                                {selectableProtocolExams.map(ex => {
                                                     const isActive = selectedExam?.id === ex.id;
                                                     const isChecked = selectedExamIds.has(ex.id);
                                                     const notPrints = ex.printsOnReport === false;
@@ -5502,6 +5600,160 @@ const LaboratorioLaudos = () => {
             </div>
         </div>
         </EmissionAtContext.Provider>
+    );
+};
+
+const LaboratorioLaudos = () => {
+    const { authUser, tenantLink, isSuperAdmin, loading: authLoading } = useAuth();
+    const userId = authUser?.id || null;
+    const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
+    const isConsultaUnidade = !isSuperAdmin && tenantLink?.role === 'CONSULTA_UNIDADE';
+    const consultaTenantId = typeof tenantLink?.tenant_id === 'string' && tenantLink.tenant_id.trim()
+        ? tenantLink.tenant_id.trim()
+        : null;
+    const scopeIdentity = `${userId || 'anon'}:${consultaTenantId || 'no-tenant'}`;
+
+    const [consultaScope, setConsultaScope] = useState({
+        identity: null,
+        status: 'idle',
+        origin: null,
+        error: null
+    });
+    const [retryCount, setRetryCount] = useState(0);
+
+    useEffect(() => {
+        if (authLoading || !isConsultaUnidade || !RECOLETA_ENABLED) {
+            return undefined;
+        }
+
+        if (!consultaTenantId) {
+            setConsultaScope({
+                identity: scopeIdentity,
+                status: 'error',
+                origin: null,
+                error: 'Não foi possível identificar a unidade ativa para consulta de laudos.'
+            });
+            return undefined;
+        }
+
+        let cancelled = false;
+        setConsultaScope({
+            identity: scopeIdentity,
+            status: 'loading',
+            origin: null,
+            error: null
+        });
+
+        resolverOrigemConsulta(consultaTenantId)
+            .then((authorizedOrigin) => {
+                if (cancelled) return;
+                setConsultaScope({
+                    identity: scopeIdentity,
+                    status: 'ready',
+                    origin: authorizedOrigin,
+                    error: null
+                });
+            })
+            .catch((err) => {
+                if (cancelled) return;
+                console.error('Erro ao resolver origem autorizada de consulta:', err);
+                setConsultaScope({
+                    identity: scopeIdentity,
+                    status: 'error',
+                    origin: null,
+                    error: 'Não foi possível validar a unidade autorizada para consulta de laudos.'
+                });
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [authLoading, isConsultaUnidade, scopeIdentity, consultaTenantId, retryCount]);
+
+    if (authLoading) {
+        return (
+            <div className="lab-laudos-container">
+                <div className="lab-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px', padding: '3rem', color: '#64748b' }}>
+                    <Loader2 size={20} className="spin" />
+                    <span>Carregando laudos...</span>
+                </div>
+            </div>
+        );
+    }
+
+    if (isConsultaUnidade) {
+        if (!RECOLETA_ENABLED) {
+            return (
+                <div className="lab-laudos-container">
+                    <div className="lab-card" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '12px', padding: '3rem', textAlign: 'center' }}>
+                        <AlertTriangle size={40} color="#f59e0b" />
+                        <h3 style={{ margin: 0, color: '#0f172a', fontSize: '1.1rem', fontWeight: 600 }}>
+                            Consulta de laudos indisponível
+                        </h3>
+                        <p style={{ margin: 0, color: '#64748b', maxWidth: '460px', fontSize: '0.9rem' }}>
+                            A emissão e consulta de laudos por unidade está indisponível no momento.
+                        </p>
+                    </div>
+                </div>
+            );
+        }
+
+        const isScopeCurrent = consultaScope.identity === scopeIdentity;
+
+        if (!consultaTenantId || (isScopeCurrent && consultaScope.status === 'error')) {
+            return (
+                <div className="lab-laudos-container">
+                    <div className="lab-card" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '14px', padding: '3rem', textAlign: 'center' }}>
+                        <AlertTriangle size={40} color="#ef4444" />
+                        <h3 style={{ margin: 0, color: '#0f172a', fontSize: '1.1rem', fontWeight: 600 }}>
+                            Não foi possível carregar a consulta da unidade
+                        </h3>
+                        <p style={{ margin: 0, color: '#64748b', maxWidth: '460px', fontSize: '0.9rem' }}>
+                            {!consultaTenantId
+                                ? 'Não foi possível identificar a unidade ativa para consulta de laudos.'
+                                : (consultaScope.error || 'Não foi possível validar a unidade autorizada para consulta de laudos.')}
+                        </p>
+                        {consultaTenantId && (
+                            <button
+                                type="button"
+                                className="lab-btn lab-btn-primary"
+                                onClick={() => setRetryCount(c => c + 1)}
+                            >
+                                <RefreshCw size={16} />
+                                Tentar novamente
+                            </button>
+                        )}
+                    </div>
+                </div>
+            );
+        }
+
+        if (!isScopeCurrent || consultaScope.status !== 'ready' || !consultaScope.origin) {
+            return (
+                <div className="lab-laudos-container">
+                    <div className="lab-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px', padding: '3rem', color: '#64748b' }}>
+                        <Loader2 size={20} className="spin" />
+                        <span>Validando unidade de origem...</span>
+                    </div>
+                </div>
+            );
+        }
+
+        return (
+            <LaboratorioLaudosContent
+                key={`consulta:${userId || 'anon'}:${consultaTenantId}:${consultaScope.origin}`}
+                isConsultaUnidade={true}
+                consultaTenantId={consultaTenantId}
+                consultaOrigin={consultaScope.origin}
+            />
+        );
+    }
+
+    const generalTenantKey = tenantLink?.tenant_id || tenantLink?.id || 'default';
+    return (
+        <LaboratorioLaudosContent
+            key={`geral:${userId || 'anon'}:${generalTenantKey}:${role}`}
+        />
     );
 };
 

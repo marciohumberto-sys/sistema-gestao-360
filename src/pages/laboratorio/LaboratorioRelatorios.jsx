@@ -11,6 +11,7 @@ import {
     buildOrigemReport,
     buildMedicoReport
 } from '../../services/api/laboratorioRelatorios.service';
+import { resolverOrigemConsulta } from '../../services/api/laboratorioConsultaUnidade.service';
 import { useAuth } from '../../context/AuthContext';
 import { TODAS_ORIGENS, normalizeString } from '../../utils/laboratorioHelpers';
 import ExcelJS from 'exceljs';
@@ -70,20 +71,31 @@ const groupPeriodoPatients = (attendances) => {
     return { rows, unlinkedAttendances };
 };
 
-const LaboratorioRelatorios = () => {
-    const { tenantLink, loading: authLoading } = useAuth();
-    const activeTenantId = tenantLink?.tenant_id || null;
+const LaboratorioRelatoriosContent = ({
+    authLoading = false,
+    activeTenantId = null,
+    isConsultaUnidade = false,
+    consultaOrigin = null,
+    consultaStatus = 'idle',
+    consultaError = null,
+    onRetryConsultaOrigin = null
+}) => {
+    const isConsultaReady = !isConsultaUnidade || (
+        consultaStatus === 'ready' &&
+        Boolean(activeTenantId) &&
+        Boolean(consultaOrigin)
+    );
 
     const [activeTab, setActiveTab] = useState('periodo'); // 'periodo', 'exames', 'origem', 'medico'
     const [periodView, setPeriodView] = useState('atendimentos');
 
-    const [formFilters, setFormFilters] = useState({
+    const [formFilters, setFormFilters] = useState(() => ({
         dataInicial: getTodayFormat(),
         dataFinal: getTodayFormat(),
         codigo: '',
-        origem: 'Todas',
+        origem: isConsultaUnidade ? (consultaOrigin || '') : 'Todas',
         exame: '' // id do exame selecionado
-    });
+    }));
 
     const [loading, setLoading] = useState(false);
 
@@ -115,10 +127,22 @@ const LaboratorioRelatorios = () => {
 
     const hasSearched = Boolean(hasSearchedByTab[activeTab]);
     const currentError = searchErrors[activeTab] || null;
-    const activeAppliedFilters = useMemo(
-        () => appliedFiltersByTab[activeTab] || resolveTabFilters(activeTab, formFilters),
-        [appliedFiltersByTab, activeTab, formFilters]
-    );
+    const activeAppliedFilters = useMemo(() => {
+        if (appliedFiltersByTab[activeTab]) {
+            return appliedFiltersByTab[activeTab];
+        }
+        if (isConsultaUnidade) {
+            if (!consultaOrigin) {
+                return {
+                    ...resolveTabFilters(activeTab, { ...formFilters, origem: '' }),
+                    origem: '',
+                    attendance_origin: ''
+                };
+            }
+            return resolveTabFilters(activeTab, { ...formFilters, origem: consultaOrigin });
+        }
+        return resolveTabFilters(activeTab, formFilters);
+    }, [appliedFiltersByTab, activeTab, formFilters, isConsultaUnidade, consultaOrigin]);
 
     const periodoReport = useMemo(() => buildPeriodoReport(periodResults), [periodResults]);
     const examesReport = useMemo(
@@ -159,6 +183,9 @@ const LaboratorioRelatorios = () => {
     const examRef = useRef(null);
 
     const fetchExams = useCallback(async () => {
+        if (isConsultaUnidade && (!isConsultaReady || !activeTenantId)) {
+            return;
+        }
         try {
             setExamsLoadError(null);
             const exams = await laboratorioRelatoriosService.listarExamesFiltro({
@@ -169,13 +196,13 @@ const LaboratorioRelatorios = () => {
             console.error('Erro ao carregar exames para filtro:', err);
             setExamsLoadError(err?.message || 'Não foi possível carregar a lista de exames para o filtro.');
         }
-    }, [activeTenantId]);
+    }, [activeTenantId, isConsultaUnidade, isConsultaReady]);
 
     useEffect(() => {
-        if (!authLoading) {
+        if (!authLoading && (!isConsultaUnidade || isConsultaReady)) {
             fetchExams();
         }
-    }, [authLoading, fetchExams]);
+    }, [authLoading, isConsultaUnidade, isConsultaReady, fetchExams]);
 
     useEffect(() => {
         // Isolar a regra de impressão (paisagem) exclusivamente para o ciclo de vida desta tela
@@ -211,13 +238,28 @@ const LaboratorioRelatorios = () => {
     };
 
     const handleBuscar = async () => {
+        if (authLoading) return;
+        if (isConsultaUnidade && (!isConsultaReady || !activeTenantId || !consultaOrigin)) {
+            return;
+        }
+
         const currentTab = activeTab;
         if (currentTab === 'exames' && !formFilters.exame) {
             alert('Selecione um exame para gerar o relatório.');
             return;
         }
 
-        const effectiveFilters = resolveTabFilters(currentTab, formFilters);
+        const effectiveFilters = resolveTabFilters(
+            currentTab,
+            isConsultaUnidade ? { ...formFilters, origem: consultaOrigin } : formFilters
+        );
+
+        if (
+            isConsultaUnidade &&
+            (effectiveFilters.origem !== consultaOrigin || effectiveFilters.attendance_origin !== consultaOrigin)
+        ) {
+            return;
+        }
 
         setLoading(true);
         setHasSearchedByTab(prev => ({ ...prev, [currentTab]: true }));
@@ -230,14 +272,21 @@ const LaboratorioRelatorios = () => {
                 tenantId: activeTenantId
             });
 
+            const scopedItems = isConsultaUnidade
+                ? (allItems || []).filter(item =>
+                    String(item?.attendance_origin || '').trim() === consultaOrigin &&
+                    (!item?.tenant_id || String(item.tenant_id).trim() === activeTenantId)
+                )
+                : allItems;
+
             if (currentTab === 'exames') {
-                setExamResults(allItems);
+                setExamResults(scopedItems);
             } else if (currentTab === 'origem') {
-                setOriginResults(allItems);
+                setOriginResults(scopedItems);
             } else if (currentTab === 'medico') {
-                setMedicoResults(allItems);
+                setMedicoResults(scopedItems);
             } else {
-                setPeriodResults(allItems);
+                setPeriodResults(scopedItems);
             }
         } catch (error) {
             console.error('Erro ao buscar relatórios:', error);
@@ -251,14 +300,14 @@ const LaboratorioRelatorios = () => {
         }
     };
 
-    const hasPrintableOrExportableData = !loading && !currentError && (
+    const hasPrintableOrExportableData = (!isConsultaUnidade || isConsultaReady) && !loading && !currentError && (
         activeTab === 'origem'
             ? originReportData.length > 0
             : (activeTab === 'medico' ? medicoReportData.length > 0 : (isPatientPeriodView ? patientPeriodReport.rows.length > 0 : attendancesToRender.length > 0))
     );
 
     const handleExportExcel = async () => {
-        if (!hasPrintableOrExportableData) return;
+        if ((isConsultaUnidade && !isConsultaReady) || !hasPrintableOrExportableData) return;
         
         const workbook = new ExcelJS.Workbook();
         const worksheet = workbook.addWorksheet('Relatorio', {
@@ -505,9 +554,16 @@ const LaboratorioRelatorios = () => {
     };
 
     const handlePrint = () => {
-        if (!hasPrintableOrExportableData) return;
+        if ((isConsultaUnidade && !isConsultaReady) || !hasPrintableOrExportableData) return;
         window.print();
     };
+
+    const consultaOriginDisplayLabel = useMemo(() => {
+        if (!isConsultaUnidade) return '';
+        if (consultaStatus === 'loading' || consultaStatus === 'idle') return 'Validando origem...';
+        if (!consultaOrigin) return 'Indisponível';
+        return formatAttendanceOrigin(consultaOrigin);
+    }, [isConsultaUnidade, consultaStatus, consultaOrigin]);
 
     // Filter Logic for Custom Dropdowns
     const originOptions = [{ value: 'Todas', label: 'Todas' }, ...TODAS_ORIGENS];
@@ -740,12 +796,54 @@ const LaboratorioRelatorios = () => {
 
             {/* Filtros */}
             <div className="lab-rel-filters-card">
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1rem', color: '#475569' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1rem', color: '#475569' }}>
                     <Search size={18} />
                     <h3 style={{ fontSize: '1rem', fontWeight: '700', margin: 0 }}>Filtros do relatório</h3>
                 </div>
 
-                {examsLoadError && activeTab !== 'origem' && activeTab !== 'medico' && (
+                {isConsultaUnidade && consultaStatus === 'error' && (
+                    <div
+                        role="alert"
+                        style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '0.75rem',
+                            background: '#fef2f2',
+                            border: '1px solid #fecaca',
+                            color: '#b91c1c',
+                            padding: '0.65rem 1rem',
+                            borderRadius: '8px',
+                            marginBottom: '1rem',
+                            fontSize: '0.875rem'
+                        }}
+                    >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                            <AlertCircle size={18} />
+                            <span>{consultaError || 'Não foi possível validar a origem autorizada para consulta de relatórios.'}</span>
+                        </div>
+                        {activeTenantId && onRetryConsultaOrigin && (
+                            <button
+                                type="button"
+                                onClick={onRetryConsultaOrigin}
+                                style={{
+                                    background: '#ffffff',
+                                    border: '1px solid #fca5a5',
+                                    color: '#b91c1c',
+                                    borderRadius: '6px',
+                                    padding: '0.25rem 0.75rem',
+                                    fontWeight: '600',
+                                    cursor: 'pointer',
+                                    whiteSpace: 'nowrap'
+                                }}
+                            >
+                                Tentar novamente
+                            </button>
+                        )}
+                    </div>
+                )}
+
+                {(!isConsultaUnidade || isConsultaReady) && examsLoadError && activeTab !== 'origem' && activeTab !== 'medico' && (
                     <div
                         role="alert"
                         style={{
@@ -823,34 +921,47 @@ const LaboratorioRelatorios = () => {
                     <div className="lab-filter-item" ref={originRef}>
                         <label>Origem</label>
                         <div className="lab-custom-dropdown">
-                            <input
-                                type="text"
-                                placeholder="Todas"
-                                value={isOriginOpen ? originSearch : (originOptions.find(o => o.value === formFilters.origem)?.label || 'Todas')}
-                                onChange={(e) => {
-                                    setOriginSearch(e.target.value);
-                                    setIsOriginOpen(true);
-                                }}
-                                onClick={() => {
-                                    setIsOriginOpen(true);
-                                    setOriginSearch('');
-                                }}
-                            />
-                            {isOriginOpen && (
-                                <div className="lab-custom-dropdown-list">
-                                    {filteredOrigins.length > 0 ? filteredOrigins.map(o => (
-                                        <div 
-                                            key={o.value} 
-                                            className={`lab-custom-dropdown-item ${formFilters.origem === o.value ? 'highlighted' : ''}`}
-                                            onClick={() => {
-                                                setFormFilters({...formFilters, origem: o.value});
-                                                setIsOriginOpen(false);
-                                            }}
-                                        >
-                                            {o.label}
+                            {isConsultaUnidade ? (
+                                <input
+                                    type="text"
+                                    value={consultaOriginDisplayLabel}
+                                    readOnly
+                                    disabled
+                                    aria-label="Origem fixa da unidade"
+                                    style={{ backgroundColor: '#f8fafc', color: '#475569', cursor: 'not-allowed' }}
+                                />
+                            ) : (
+                                <>
+                                    <input
+                                        type="text"
+                                        placeholder="Todas"
+                                        value={isOriginOpen ? originSearch : (originOptions.find(o => o.value === formFilters.origem)?.label || 'Todas')}
+                                        onChange={(e) => {
+                                            setOriginSearch(e.target.value);
+                                            setIsOriginOpen(true);
+                                        }}
+                                        onClick={() => {
+                                            setIsOriginOpen(true);
+                                            setOriginSearch('');
+                                        }}
+                                    />
+                                    {isOriginOpen && (
+                                        <div className="lab-custom-dropdown-list">
+                                            {filteredOrigins.length > 0 ? filteredOrigins.map(o => (
+                                                <div 
+                                                    key={o.value} 
+                                                    className={`lab-custom-dropdown-item ${formFilters.origem === o.value ? 'highlighted' : ''}`}
+                                                    onClick={() => {
+                                                        setFormFilters({...formFilters, origem: o.value});
+                                                        setIsOriginOpen(false);
+                                                    }}
+                                                >
+                                                    {o.label}
+                                                </div>
+                                            )) : <div className="lab-custom-dropdown-item" style={{color:'#94a3b8'}}>Nenhuma origem encontrada</div>}
                                         </div>
-                                    )) : <div className="lab-custom-dropdown-item" style={{color:'#94a3b8'}}>Nenhuma origem encontrada</div>}
-                                </div>
+                                    )}
+                                </>
                             )}
                         </div>
                     </div>
@@ -897,7 +1008,7 @@ const LaboratorioRelatorios = () => {
                         <button 
                             className="lab-btn lab-btn-primary" 
                             onClick={handleBuscar}
-                            disabled={loading || authLoading}
+                            disabled={loading || authLoading || (isConsultaUnidade && !isConsultaReady)}
                         >
                             {loading ? <span className="lab-spinner" style={{width: 16, height: 16, border: '2px solid rgba(255,255,255,0.3)', borderTopColor: '#fff', borderRadius: '50%', display: 'inline-block', animation: 'spin 1s linear infinite', marginRight: 6}}></span> : <Search size={16} />}
                             {loading ? 'Buscando...' : 'Buscar'}
@@ -1208,6 +1319,117 @@ const LaboratorioRelatorios = () => {
                 @keyframes spin { 100% { transform: rotate(360deg); } }
             `}} />
         </div>
+    );
+};
+
+const LaboratorioRelatorios = () => {
+    const { authUser, tenantLink, isSuperAdmin, loading: authLoading } = useAuth();
+    const userId = authUser?.id || null;
+    const role = isSuperAdmin ? 'SUPERADMIN' : (tenantLink?.role || 'VISUALIZADOR');
+    const isConsultaUnidade = !isSuperAdmin && tenantLink?.role === 'CONSULTA_UNIDADE';
+    const consultaTenantId = typeof tenantLink?.tenant_id === 'string' && tenantLink.tenant_id.trim()
+        ? tenantLink.tenant_id.trim()
+        : null;
+    const activeTenantId = isConsultaUnidade ? consultaTenantId : (tenantLink?.tenant_id || null);
+    const scopeIdentity = `${userId || 'anon'}:${consultaTenantId || 'no-tenant'}`;
+
+    const [consultaScope, setConsultaScope] = useState({
+        identity: null,
+        status: 'idle',
+        origin: null,
+        error: null
+    });
+    const [retryCount, setRetryCount] = useState(0);
+
+    useEffect(() => {
+        if (authLoading || !isConsultaUnidade) {
+            return undefined;
+        }
+
+        if (!consultaTenantId) {
+            setConsultaScope({
+                identity: scopeIdentity,
+                status: 'error',
+                origin: null,
+                error: 'Não foi possível identificar a unidade ativa para consultar os relatórios.'
+            });
+            return undefined;
+        }
+
+        let cancelled = false;
+        setConsultaScope({
+            identity: scopeIdentity,
+            status: 'loading',
+            origin: null,
+            error: null
+        });
+
+        resolverOrigemConsulta(consultaTenantId)
+            .then((authorizedOrigin) => {
+                if (cancelled) return;
+                setConsultaScope({
+                    identity: scopeIdentity,
+                    status: 'ready',
+                    origin: authorizedOrigin,
+                    error: null
+                });
+            })
+            .catch((err) => {
+                if (cancelled) return;
+                console.error('Erro ao resolver origem autorizada para relatórios:', err);
+                setConsultaScope({
+                    identity: scopeIdentity,
+                    status: 'error',
+                    origin: null,
+                    error: 'Não foi possível validar a origem autorizada para consulta de relatórios.'
+                });
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [authLoading, isConsultaUnidade, scopeIdentity, consultaTenantId, retryCount]);
+
+    if (authLoading) {
+        return (
+            <div className="lab-rel-container">
+                <div className="lab-rel-filters-card" style={{ textAlign: 'center', padding: '3rem', color: '#64748b' }}>
+                    Carregando relatórios...
+                </div>
+            </div>
+        );
+    }
+
+    const isScopeCurrent = consultaScope.identity === scopeIdentity;
+    const effectiveStatus = !isConsultaUnidade
+        ? 'ready'
+        : (!consultaTenantId
+            ? 'error'
+            : (isScopeCurrent ? consultaScope.status : 'loading'));
+    const effectiveOrigin = isConsultaUnidade && isScopeCurrent && consultaScope.status === 'ready'
+        ? consultaScope.origin
+        : null;
+    const effectiveError = isConsultaUnidade
+        ? (!consultaTenantId
+            ? 'Não foi possível identificar a unidade ativa para consultar os relatórios.'
+            : (isScopeCurrent ? consultaScope.error : null))
+        : null;
+
+    const contentKey = isConsultaUnidade
+        ? `consulta:${userId || 'anon'}:${consultaTenantId || 'no-tenant'}:${effectiveOrigin || 'unready'}`
+        : `geral:${userId || 'anon'}:${activeTenantId || 'no-tenant'}:${role}`;
+
+    return (
+        <LaboratorioRelatoriosContent
+            key={contentKey}
+            authLoading={authLoading}
+            activeTenantId={activeTenantId}
+            isConsultaUnidade={isConsultaUnidade}
+            consultaOrigin={effectiveOrigin}
+            consultaStatus={effectiveStatus}
+            consultaError={effectiveError}
+            onRetryConsultaOrigin={() => setRetryCount(c => c + 1)}
+        />
     );
 };
 

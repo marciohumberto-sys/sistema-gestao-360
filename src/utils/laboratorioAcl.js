@@ -4,7 +4,7 @@
  */
 
 export const canViewLaboratorio = (role) => {
-    return ['SUPERADMIN', 'ADMIN', 'GESTOR', 'OPERADOR', 'ADMINISTRADOR', 'RECEPCAO', 'COLETA', 'TECNICO', 'BIOMEDICO', 'VISUALIZADOR'].includes(role);
+    return ['SUPERADMIN', 'ADMIN', 'GESTOR', 'OPERADOR', 'ADMINISTRADOR', 'RECEPCAO', 'COLETA', 'TECNICO', 'BIOMEDICO', 'VISUALIZADOR', 'CONSULTA_UNIDADE'].includes(role);
 };
 
 export const canManageLaboratorioUsers = (role) => {
@@ -12,7 +12,7 @@ export const canManageLaboratorioUsers = (role) => {
 };
 
 export const canWriteLaboratorio = (role) => {
-    if (role === 'VISUALIZADOR') return false;
+    if (role === 'VISUALIZADOR' || role === 'CONSULTA_UNIDADE') return false;
     return true; // As outras roles já têm acesso por rota, se passaram nelas, podem escrever no seu escopo
 };
 
@@ -84,6 +84,15 @@ export const canAccessLaboratorio = (role, featurePath) => {
             '/laboratorio/dashboard',
             '/laboratorio/conferencia',
             '/laboratorio/laudos'
+        ];
+        return allowedPaths.some(p => featurePath.startsWith(p));
+    }
+
+    if (role === 'CONSULTA_UNIDADE') {
+        const allowedPaths = [
+            '/laboratorio/dashboard',
+            '/laboratorio/laudos',
+            '/laboratorio/relatorios'
         ];
         return allowedPaths.some(p => featurePath.startsWith(p));
     }

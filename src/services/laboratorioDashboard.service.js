@@ -77,6 +77,88 @@ class LaboratorioDashboardService {
     // Definimos o mesmo TENANT_ID usado no laboratório
     static TENANT_ID = '6e9e8e54-c9ec-42cf-a2a2-6f5e0ae8d832';
 
+    async fetchLaboratorioDashboardConsultationData(activeTenantId) {
+        try {
+            if (!activeTenantId) {
+                throw new Error('Tenant ativo indisponível.');
+            }
+
+            const { data, error } = await supabase.rpc('rpc_lab_dashboard_consultation', {
+                p_tenant_id: activeTenantId
+            });
+
+            if (error) throw error;
+            if (!data || typeof data !== 'object' || Array.isArray(data)) {
+                throw new Error('Resposta inválida da consulta da Dashboard.');
+            }
+
+            const STATUS_META = {
+                aguardando_coleta: { label: 'Aguardando coleta', color: '#f59e0b', alert: false },
+                aguardando_recoleta: { label: 'Aguardando recoleta', color: '#d97706', alert: true },
+                aguardando_digitacao: { label: 'Aguardando digitação', color: '#3b82f6', alert: false },
+                resultado_digitado: { label: 'Resultado digitado', color: '#8b5cf6', alert: false },
+                aguardando_conferencia: { label: 'Aguardando conferência', color: '#ef4444', alert: true },
+                conferido: { label: 'Conferido', color: '#0ea5e9', alert: false },
+                liberado: { label: 'Liberado', color: '#10b981', alert: false },
+                cancelado: { label: 'Cancelado', color: '#64748b', alert: false },
+                nao_classificado: { label: 'Não classificado', color: '#94a3b8', alert: false }
+            };
+
+            const examesHoje = Number(data.cards?.examesHoje ?? 0);
+
+            const statusExames = Array.isArray(data.statusExames)
+                ? data.statusExames.map(item => {
+                    const meta = STATUS_META[item?.key] || {};
+                    const quantidade = Number(item?.quantidade ?? 0);
+                    return {
+                        ...item,
+                        label: item?.label ?? meta.label ?? item?.key ?? 'Status',
+                        quantidade,
+                        color: item?.color ?? meta.color ?? '#94a3b8',
+                        alert: item?.alert ?? meta.alert ?? false,
+                        percentual: item?.percentual ?? (examesHoje > 0 ? Math.round((quantidade / examesHoje) * 100) : 0)
+                    };
+                })
+                : [];
+
+            const producaoPorSetor = Array.isArray(data.producaoPorSetor)
+                ? data.producaoPorSetor.map((item, idx) => {
+                    const quantidade = Number(item?.quantidade ?? 0);
+                    return {
+                        ...item,
+                        id: item?.id ?? `sector_${idx}`,
+                        nome: item?.nome || 'Setor não identificado',
+                        quantidade,
+                        percentual: item?.percentual ?? (examesHoje > 0 ? Math.round((quantidade / examesHoje) * 100) : 0)
+                    };
+                })
+                : [];
+
+            return {
+                origin: typeof data.origin === 'string' ? data.origin.trim() : (data.origin ?? null),
+                referenceDate: data.referenceDate ?? null,
+                cards: {
+                    pacientesHoje: Number(data.cards?.pacientesHoje ?? 0),
+                    examesHoje,
+                    aguardandoConferencia: Number(data.cards?.aguardandoConferencia ?? 0),
+                    examesLiberadosHoje: Number(data.cards?.examesLiberadosHoje ?? 0),
+                    taxaLiberacaoHoje: Number(data.cards?.taxaLiberacaoHoje ?? 0)
+                },
+                statusExames,
+                producaoPorSetor,
+                indicadoresOperacionais: {
+                    recoletasPendentes: data.indicadoresOperacionais?.recoletasPendentes ?? null,
+                    recoletasRealizadasHoje: data.indicadoresOperacionais?.recoletasRealizadasHoje ?? null
+                },
+                atividadesRecentes: Array.isArray(data.atividadesRecentes) ? data.atividadesRecentes : [],
+                atividadesError: Boolean(data.atividadesError)
+            };
+        } catch (error) {
+            console.error('[LaboratorioDashboardService] Erro ao buscar dados de consulta por unidade:', error);
+            throw error;
+        }
+    }
+
     async fetchLaboratorioDashboardData(activeTenantId = null) {
         try {
             const tenantId = RECOLETA_ENABLED ? activeTenantId : LaboratorioDashboardService.TENANT_ID;
