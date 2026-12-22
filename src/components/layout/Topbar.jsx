@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Bell, User, Plus, LogOut, Building2, CheckCircle2 } from 'lucide-react';
 import { brandConfig } from '../../config/brand';
+import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
 import { getLogoClickRedirectPath } from '../../utils/authUtils';
 import { useCompras } from '../../context/ComprasContext';
@@ -10,10 +11,133 @@ import FarmaciaAlertModal from '../../pages/farmacia/components/FarmaciaAlertMod
 import '../../pages/farmacia/FarmaciaModal.css';
 import '../../pages/farmacia/FarmaciaPages.css';
 
+const RECOLETA_ENABLED = import.meta.env.VITE_LAB_RECOLETA_ENABLED === 'true';
+
+// Sino exclusivo do Laboratorio: recebe somente o total autorizado pelo banco.
+const LabRecoletaBell = ({ tenantId }) => {
+    const [count, setCount] = useState(null);
+    const [hasError, setHasError] = useState(false);
+    const [open, setOpen] = useState(false);
+    const bellRef = useRef(null);
+    const buttonRef = useRef(null);
+    const refreshRef = useRef(null);
+
+    useEffect(() => {
+        let stopped = false;
+        let inFlight = false;
+
+        const refresh = async () => {
+            if (stopped || inFlight) return;
+            inFlight = true;
+            try {
+                const { data, error } = await supabase.rpc('rpc_lab_count_pending_recollections', {
+                    p_tenant_id: tenantId
+                });
+                if (error) throw error;
+                const nextCount = Number(data);
+                if (data == null || !Number.isSafeInteger(nextCount) || nextCount < 0) {
+                    throw new Error('Contagem de recoletas inválida.');
+                }
+                if (!stopped) {
+                    setCount(nextCount);
+                    setHasError(false);
+                }
+            } catch {
+                if (!stopped) {
+                    // Não informar zero ou preservar um total antigo se a consulta falhar.
+                    setCount(null);
+                    setHasError(true);
+                }
+            } finally {
+                inFlight = false;
+            }
+        };
+
+        refreshRef.current = refresh;
+        refresh();
+        const interval = setInterval(() => {
+            if (!document.hidden) refresh();
+        }, 60000);
+        const handleVisibility = () => {
+            if (!document.hidden) refresh();
+        };
+        document.addEventListener('visibilitychange', handleVisibility);
+
+        return () => {
+            stopped = true;
+            refreshRef.current = null;
+            clearInterval(interval);
+            document.removeEventListener('visibilitychange', handleVisibility);
+        };
+    }, [tenantId]);
+
+    useEffect(() => {
+        if (!open) return;
+        const handleOutside = (event) => {
+            if (bellRef.current && !bellRef.current.contains(event.target)) setOpen(false);
+        };
+        const handleEscape = (event) => {
+            if (event.key === 'Escape') {
+                setOpen(false);
+                buttonRef.current?.focus();
+            }
+        };
+        document.addEventListener('mousedown', handleOutside);
+        document.addEventListener('keydown', handleEscape);
+        return () => {
+            document.removeEventListener('mousedown', handleOutside);
+            document.removeEventListener('keydown', handleEscape);
+        };
+    }, [open]);
+
+    const hasPending = count !== null && count > 0;
+    const countLabel = hasPending
+        ? `${count} ${count === 1 ? 'recoleta pendente' : 'recoletas pendentes'}`
+        : 'Nenhuma recoleta pendente';
+
+    return (
+        <div ref={bellRef} style={{ position: 'relative' }}>
+            <button ref={buttonRef} type="button" className="topbar-action-btn"
+                aria-label={hasPending ? `Notificações: ${countLabel}` : 'Notificações de recoleta'}
+                aria-expanded={open}
+                aria-controls={open ? 'lab-recoleta-notification' : undefined}
+                onClick={() => {
+                    if (!open) refreshRef.current?.();
+                    setOpen(!open);
+                }}
+                style={{ position: 'relative', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', justifyContent: 'center', width: '40px', height: '40px', borderRadius: '50%', transition: 'all 0.2s ease' }}
+                onMouseEnter={e => { e.currentTarget.style.backgroundColor = 'var(--bg)'; e.currentTarget.style.color = 'var(--color-primary)'; e.currentTarget.style.boxShadow = 'var(--shadow-sm)'; }}
+                onMouseLeave={e => { e.currentTarget.style.backgroundColor = 'transparent'; e.currentTarget.style.color = 'var(--text-muted)'; e.currentTarget.style.boxShadow = 'none'; }}
+            >
+                <Bell size={20} />
+                {hasPending && (
+                    <span aria-hidden="true" style={{ position: 'absolute', top: 0, right: 0, minWidth: '18px', height: '18px', boxSizing: 'border-box', padding: '0 4px', borderRadius: '999px', backgroundColor: '#dc2626', color: '#fff', border: '1px solid var(--bg)', fontSize: '10px', fontWeight: 700, lineHeight: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                        {count}
+                    </span>
+                )}
+            </button>
+
+            {open && (
+                <div id="lab-recoleta-notification" style={{ position: 'absolute', top: 'calc(100% + 12px)', right: 0, width: '250px', maxWidth: 'calc(100vw - 32px)', backgroundColor: '#fff', borderRadius: '12px', boxShadow: '0 10px 25px rgba(0,0,0,0.1)', border: '1px solid #e2e8f0', overflow: 'hidden', zIndex: 100 }}>
+                    <div role="status" aria-live="polite" style={{ padding: '16px', backgroundColor: '#f8fafc' }}>
+                        <span style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#64748b', marginBottom: '6px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Notificações</span>
+                        <span style={{ display: 'block', fontSize: '13px', fontWeight: 700, color: hasPending ? '#b45309' : '#0f172a', lineHeight: 1.4 }}>
+                            {hasError ? 'Não foi possível consultar as recoletas.' : count === null ? 'Consultando recoletas...' : countLabel}
+                        </span>
+                        {hasPending && (
+                            <span style={{ display: 'block', fontSize: '11px', color: '#64748b', lineHeight: 1.4, marginTop: '4px' }}>Existem exames aguardando nova coleta.</span>
+                        )}
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+};
+
 const Topbar = () => {
     const location = useLocation();
     const navigate = useNavigate();
-    const { authUser, logout, isSuperAdmin, accessibleModules, tenantLink } = useAuth();
+    const { authUser, logout, isSuperAdmin, accessibleModules, tenantLink, loading: authLoading } = useAuth();
     
     // Derivar nome do usuário a exibir: full_name > name > login derivado do email
     const displayName = authUser?.user_metadata?.full_name
@@ -26,6 +150,10 @@ const Topbar = () => {
     const isFarmacia = location.pathname.startsWith('/farmacia');
     const isCompras = location.pathname.startsWith('/compras');
     const isPlanejamento = location.pathname.startsWith('/planejamento');
+    const isLaboratorio = location.pathname === '/laboratorio' || location.pathname.startsWith('/laboratorio/');
+    const labNotificationsEnabled = RECOLETA_ENABLED && isLaboratorio && !authLoading
+        && Boolean(authUser?.id && tenantLink?.tenant_id && tenantLink?.user_id === authUser.id)
+        && (isSuperAdmin || accessibleModules.includes('LABORATORIO'));
 
     const { 
         entidadesPermitidas, 
@@ -230,13 +358,20 @@ const Topbar = () => {
 
                 {showGlobalAddButton && <div style={{ width: '1px', height: '24px', backgroundColor: 'var(--border)', margin: '0 0.25rem' }} />}
 
-                <button className="topbar-action-btn" aria-label="Notificações"
-                    style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', justifyContent: 'center', width: '40px', height: '40px', borderRadius: '50%', transition: 'all 0.2s ease' }}
-                    onMouseEnter={e => { e.currentTarget.style.backgroundColor = 'var(--bg)'; e.currentTarget.style.color = 'var(--color-primary)'; e.currentTarget.style.boxShadow = 'var(--shadow-sm)'; }}
-                    onMouseLeave={e => { e.currentTarget.style.backgroundColor = 'transparent'; e.currentTarget.style.color = 'var(--text-muted)'; e.currentTarget.style.boxShadow = 'none'; }}
-                >
-                    <Bell size={20} />
-                </button>
+                {labNotificationsEnabled ? (
+                    <LabRecoletaBell
+                        key={`${authUser.id}:${tenantLink.tenant_id}:${role}`}
+                        tenantId={tenantLink.tenant_id}
+                    />
+                ) : (
+                    <button className="topbar-action-btn" aria-label="Notificações"
+                        style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', justifyContent: 'center', width: '40px', height: '40px', borderRadius: '50%', transition: 'all 0.2s ease' }}
+                        onMouseEnter={e => { e.currentTarget.style.backgroundColor = 'var(--bg)'; e.currentTarget.style.color = 'var(--color-primary)'; e.currentTarget.style.boxShadow = 'var(--shadow-sm)'; }}
+                        onMouseLeave={e => { e.currentTarget.style.backgroundColor = 'transparent'; e.currentTarget.style.color = 'var(--text-muted)'; e.currentTarget.style.boxShadow = 'none'; }}
+                    >
+                        <Bell size={20} />
+                    </button>
+                )}
 
                 <div style={{ position: 'relative' }} ref={menuRef}>
                     <button aria-label="Perfil do Usuário"
