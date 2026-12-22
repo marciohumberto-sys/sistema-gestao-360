@@ -89,6 +89,40 @@ const parseLaudosProtocol = (value) => {
     return null;
 };
 
+// Somente metadados de exames solicitados da própria unidade. Não lê resultados
+// pendentes nem os mistura com as linhas reais usadas para emitir laudos.
+const buildConsultaPendingExams = (attendances, releasedResults, catalog, category, origin) => {
+    const catalogById = new Map(catalog.map(ex => [ex.id, ex]));
+    const releasedLinks = new Set(releasedResults
+        .filter(r => r.status === 'LIBERADO' && r.attendance_exam_id)
+        .map(r => `${r.attendance_id}:${r.attendance_exam_id}:${r.exam_id}`));
+    const pendingByAttendance = new Map();
+
+    for (const att of attendances) {
+        if (att.attendance_origin !== origin) continue;
+        const pending = new Map();
+        for (const ae of att.lab_attendance_exams || []) {
+            if (!ae.id || !ae.exam_id || !ae.status || ae.status === 'CANCELADO') continue;
+            const ex = catalogById.get(ae.exam_id);
+            if (!ex?.code || (category && !matchesExamCategory(ex.code, category))) continue;
+            if (releasedLinks.has(`${att.id}:${ae.id}:${ae.exam_id}`)) continue;
+
+            pending.set(ae.id, {
+                id: `pending:${ae.id}`,
+                exameCodigo: ex.code,
+                exameNome: ex.name || '',
+                examePrintOrder: ex.print_order ?? 999,
+                status: 'PENDENTE',
+                isLiberado: false,
+                isPendente: true,
+                printsOnReport: false
+            });
+        }
+        pendingByAttendance.set(att.id, [...pending.values()]);
+    }
+    return pendingByAttendance;
+};
+
 export const laboratorioLaudosService = {
     formatDateOnly: (dateString) => {
         if (!dateString) return '-';
@@ -103,6 +137,13 @@ export const laboratorioLaudosService = {
         try {
             const activeCategory = normalizeLaudosCategory(filters.categoria);
             const tenantId = filters.tenantId || null;
+            const isConsultaUnidade = filters.consultaUnidade === true;
+            if (isConsultaUnidade && (!tenantId || !filters.attendance_origin || filters.status !== 'LIBERADO' || !activeCategory)) {
+                throw new Error('Escopo da consulta por unidade indisponível.');
+            }
+            const attendanceExamFields = isConsultaUnidade
+                ? 'id, exam_id, collection_date, collection_time, status'
+                : 'id, exam_id, collection_date, collection_time';
             const rawProtocol = String(filters.protocol ?? '').trim();
             const protocolReference = parseLaudosProtocol(rawProtocol);
             let citologiaExamIds = [];
@@ -199,17 +240,17 @@ export const laboratorioLaudosService = {
                 if (activeCategory === LAB_EXAM_CATEGORIES.CITOLOGIA) {
                     attendancesQuery = supabase
                         .from('lab_attendances')
-                        .select('id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams!inner(id, exam_id, collection_date, collection_time)')
+                        .select(`id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams!inner(${attendanceExamFields})`)
                         .in('lab_attendance_exams.exam_id', citologiaExamIds);
                 } else if (activeCategory === LAB_EXAM_CATEGORIES.GERAIS && citologiaExamIds.length > 0) {
                     attendancesQuery = supabase
                         .from('lab_attendances')
-                        .select('id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams!inner(id, exam_id, collection_date, collection_time)')
+                        .select(`id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams!inner(${attendanceExamFields})`)
                         .not('lab_attendance_exams.exam_id', 'in', `(${citologiaExamIds.join(',')})`);
                 } else {
                     attendancesQuery = supabase
                         .from('lab_attendances')
-                        .select('id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams(id, exam_id, collection_date, collection_time)');
+                        .select(`id, protocol_number, patient_id, attendance_date, attendance_time, created_at, requesting_doctor, delivery_location, agreement, attendance_origin, lab_attendance_exams(${attendanceExamFields})`);
                 }
                 
                 if (matchedPatientIds) {
@@ -365,7 +406,16 @@ export const laboratorioLaudosService = {
             
             if (results.length === 0) return { data: [], hasMore: false };
 
-            const examIds = [...new Set(results.map(r => r.exam_id))];
+            // Reaproveita os exames solicitados já retornados na busca paginada.
+            // O catálogo acrescenta apenas identificação/ordem dos exames pendentes.
+            const consultaExamIds = isConsultaUnidade
+                ? filteredAttendances
+                    .filter(a => a.attendance_origin === filters.attendance_origin)
+                    .flatMap(a => (a.lab_attendance_exams || [])
+                        .filter(ae => ae.id && ae.exam_id && ae.status && ae.status !== 'CANCELADO')
+                        .map(ae => ae.exam_id))
+                : [];
+            const examIds = [...new Set([...results.map(r => r.exam_id), ...consultaExamIds])];
             let exams = [];
             for (let i = 0; i < examIds.length; i += 100) {
                 const chunk = examIds.slice(i, i + 100);
@@ -376,6 +426,10 @@ export const laboratorioLaudosService = {
                 if (exError) throw exError;
                 if (exData) exams = exams.concat(exData);
             }
+
+            const consultaPendingByAttendance = isConsultaUnidade
+                ? buildConsultaPendingExams(filteredAttendances, results, exams, activeCategory, filters.attendance_origin)
+                : null;
 
             if (activeCategory) {
                 exams = exams.filter(e => matchesExamCategory(e.code, activeCategory));
@@ -488,6 +542,9 @@ export const laboratorioLaudosService = {
                     medico: att.requesting_doctor,
                     attendance_origin: att.attendance_origin,
                     totalExams: categoryAttExams.length || 0,
+                    ...(isConsultaUnidade ? {
+                        consultaPendingExams: consultaPendingByAttendance.get(att.id) || []
+                    } : {}),
                     exameId: ex.id,
                     exameCodigo: ex.code,
                     exameNome: ex.name,

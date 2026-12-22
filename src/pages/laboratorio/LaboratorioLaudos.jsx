@@ -2477,6 +2477,7 @@ const LaboratorioLaudosContent = ({
                     local_entrega: ex.local_entrega,
                     attendance_origin: ex.attendance_origin,
                     totalExams: ex.totalExams,
+                    consultaPendingExams: isConsultaUnidade ? (ex.consultaPendingExams || []) : [],
                     exams: [],
                     latestEventDate: 0
                 };
@@ -2540,7 +2541,7 @@ const LaboratorioLaudosContent = ({
         });
         
         return protocolsArray;
-    }, [filteredResults, searchFilters.status, activeCategory, isExamAllowedForScope]);
+    }, [filteredResults, searchFilters.status, activeCategory, isExamAllowedForScope, isConsultaUnidade]);
 
     const selectableProtocolExams = useMemo(() => {
         if (!selectedProtocol?.exams) return [];
@@ -2613,14 +2614,33 @@ const LaboratorioLaudosContent = ({
         if (!isConsultaUnidade && attendanceAllExams && attendanceAllExams.length > 0) {
             return attendanceAllExams.filter(ex => matchesExamCategory(getExamCode(ex), activeCategory));
         }
-        return selectableProtocolExams
+        const visibleExams = selectableProtocolExams
             .filter(ex => matchesExamCategory(getExamCode(ex), activeCategory))
             .map(ex => ({
                 ...ex,
                 isLiberado: String(ex.status || '').trim().toUpperCase() === 'LIBERADO',
                 isPendente: String(ex.status || '').trim().toUpperCase() !== 'LIBERADO'
             }));
-    }, [attendanceAllExams, selectableProtocolExams, activeCategory, isConsultaUnidade]);
+        if (!isConsultaUnidade) return visibleExams;
+
+        // Pendentes entram somente na barra de chips, nunca na seleção ou emissão.
+        const pendingExams = (selectedProtocol?.consultaPendingExams || [])
+            .filter(ex => matchesExamCategory(getExamCode(ex), activeCategory))
+            .map(ex => ({
+                ...ex,
+                status: 'PENDENTE',
+                isLiberado: false,
+                isPendente: true,
+                printsOnReport: false
+            }));
+        return [...visibleExams, ...pendingExams].sort((a, b) => {
+            const orderDiff = (a.examePrintOrder ?? 999) - (b.examePrintOrder ?? 999);
+            if (orderDiff !== 0) return orderDiff;
+            const codeDiff = (a.exameCodigo || '').localeCompare(b.exameCodigo || '');
+            if (codeDiff !== 0) return codeDiff;
+            return (a.id || '').localeCompare(b.id || '');
+        });
+    }, [attendanceAllExams, selectableProtocolExams, activeCategory, isConsultaUnidade, selectedProtocol?.consultaPendingExams]);
 
     const liberadosCount = useMemo(() => {
         return displayExams.filter(e => e.isLiberado || e.status === 'LIBERADO').length;
@@ -2824,7 +2844,8 @@ const LaboratorioLaudosContent = ({
                 ...effectiveFilters,
                 page: nextPage,
                 categoria: targetCategory,
-                tenantId: currentTenantId
+                tenantId: currentTenantId,
+                consultaUnidade: isConsultaUnidade
             });
             if (requestId !== searchRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
                 return;
@@ -2914,7 +2935,8 @@ const LaboratorioLaudosContent = ({
                 ...effectiveFilters,
                 page: 0,
                 categoria: targetCategory,
-                tenantId: currentTenantId
+                tenantId: currentTenantId,
+                consultaUnidade: isConsultaUnidade
             });
             if (requestId !== searchRequestIdRef.current || activeCategoryRef.current !== targetCategory) {
                 return;
@@ -5077,7 +5099,7 @@ const LaboratorioLaudosContent = ({
                                                     <span>Cód. Paciente: {group.pacienteCode || 'N/I'}</span>
                                                     <span>
                                                         {isConsultaUnidade
-                                                            ? `${group.exams.length} ${group.exams.length === 1 ? 'liberado' : 'liberados'}`
+                                                            ? `${group.exams.length} lib. • ${group.exams.length + (group.consultaPendingExams?.length || 0)} total`
                                                             : `${group.exams.filter(e => e.status === 'LIBERADO').length} lib. • ${Math.max(group.totalExams || 0, group.exams.length)} total`}
                                                     </span>
                                                 </div>
@@ -5196,12 +5218,8 @@ const LaboratorioLaudosContent = ({
                                                 {selectedExamIds.size < liberadosCount && (
                                                     <span className="laudos-summary-sub"> ({selectedExamIds.size} selecionado{selectedExamIds.size !== 1 ? 's' : ''})</span>
                                                 )}
-                                                {!isConsultaUnidade && (
-                                                    <>
-                                                        {' '}•{' '}
-                                                        <strong>{pendentesCount}</strong> {pendentesCount === 1 ? 'pendente' : 'pendentes'}
-                                                    </>
-                                                )}
+                                                {' '}•{' '}
+                                                <strong>{pendentesCount}</strong> {pendentesCount === 1 ? 'pendente' : 'pendentes'}
                                             </span>
                                         </div>
 
@@ -5361,7 +5379,7 @@ const LaboratorioLaudosContent = ({
 
                                         const tooltipText = isLiberado
                                             ? (ex.exameNome ? `${ex.exameCodigo} — ${ex.exameNome}` : ex.exameCodigo)
-                                            : `${ex.exameCodigo}${ex.exameNome ? ` — ${ex.exameNome}` : ''} (Aguardando conferência)`;
+                                            : `${ex.exameCodigo}${ex.exameNome ? ` — ${ex.exameNome}` : ''} (${isConsultaUnidade ? 'Aguardando liberação' : 'Aguardando conferência'})`;
 
                                         return (
                                             <button
@@ -5370,11 +5388,12 @@ const LaboratorioLaudosContent = ({
                                                 className={chipClass}
                                                 onClick={() => {
                                                     if (!isLiberado) return;
-                                                    const matchingExam = (selectedProtocol?.exams || []).find(e => e.id === ex.id) || ex;
+                                                    const matchingExam = (selectedProtocol?.exams || []).find(e => e.id === ex.id);
+                                                    if (isConsultaUnidade && !matchingExam) return;
                                                     if (previewMode === 'complete') {
                                                         setPreviewMode('individual');
                                                     }
-                                                    handleSelectExam(matchingExam);
+                                                    handleSelectExam(matchingExam || ex);
                                                 }}
                                                 disabled={!isLiberado}
                                                 title={tooltipText}
