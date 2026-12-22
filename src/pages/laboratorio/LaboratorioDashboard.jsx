@@ -85,7 +85,7 @@ const LaboratorioDashboardContent = ({ tenantId = null, isConsultaUnidade = fals
     }
 
     const dashboardTitle = isConsultaUnidade && data?.origin
-        ? `Dashboard — Laboratório — ${data.origin}`
+        ? `Dashboard — Laboratório — ${data.origin.replace(/_/g, ' ')}`
         : 'Dashboard — Laboratório';
 
     if (loading) {
