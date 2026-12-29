@@ -10,9 +10,12 @@ const FarmaciaContext = createContext(null);
  * Retorna true se o usuário tiver acesso a múltiplas unidades da Farmácia.
  * Usado para decidir se o seletor de unidade deve ser exibido.
  */
-export const isMultiUnitFarmacia = (isSuperAdmin, farmaciaScopes) => {
+export const isMultiUnitFarmacia = (isSuperAdmin, farmaciaScopes, role = null) => {
     if (isSuperAdmin) return true;
     const uniqueUnitIds = [...new Set((farmaciaScopes || []).map(s => s.unit_id).filter(Boolean))];
+    if (String(role || '').trim().toUpperCase() === 'OPERADOR') {
+        return uniqueUnitIds.length > 0;
+    }
     return uniqueUnitIds.length > 1;
 };
 
@@ -38,12 +41,17 @@ const FarmaciaProviderInner = ({ children }) => {
     const effectiveTenantId = tenantLink?.tenant_id || tenantId || null;
     const isMovementInProgress = Boolean(openModal) || isSubmittingMovement;
 
+    const role = isSuperAdmin
+        ? 'SUPERADMIN'
+        : String(tenantLink?.profile || tenantLink?.role || 'VISUALIZADOR').trim().toUpperCase();
+    const isOperador = !isSuperAdmin && role === 'OPERADOR';
+
     const farmaciaScopes = (scopes || []).filter(s =>
         s.module_key?.toLowerCase() === 'farmacia' && s.unit_id
     );
     const podeTrocarUnidade =
         isUnitResolved &&
-        isMultiUnitFarmacia(isSuperAdmin, farmaciaScopes) &&
+        isMultiUnitFarmacia(isSuperAdmin, farmaciaScopes, role) &&
         unidades.length > 1;
 
     // Refs para leitura síncrona consistente durante trocas e atualizações de sessão
@@ -52,6 +60,7 @@ const FarmaciaProviderInner = ({ children }) => {
     const isMovementInProgressRef = useRef(false);
     const podeTrocarUnidadeRef = useRef(false);
     const storageKeyRef = useRef(null);
+    const lastOperadorStorageKeyRef = useRef(null);
     const activeOwnerKeyRef = useRef(null);
 
     unidadeAtivaRef.current = unidadeAtiva;
@@ -59,6 +68,9 @@ const FarmaciaProviderInner = ({ children }) => {
     isMovementInProgressRef.current = isMovementInProgress;
     podeTrocarUnidadeRef.current = podeTrocarUnidade;
     storageKeyRef.current = buildUnitStorageKey(effectiveTenantId, authUser?.id);
+    if (isOperador && storageKeyRef.current) {
+        lastOperadorStorageKeyRef.current = storageKeyRef.current;
+    }
 
     // Cópia mutável do estoque para feedback visual em tempo real (mock only)
     const [estoqueLocal, setEstoqueLocal] = useState(
@@ -111,6 +123,10 @@ const FarmaciaProviderInner = ({ children }) => {
 
         const resolveUnit = async () => {
             if (!authUser) {
+                if (lastOperadorStorageKeyRef.current) {
+                    try { sessionStorage.removeItem(lastOperadorStorageKeyRef.current); } catch (_) {}
+                    lastOperadorStorageKeyRef.current = null;
+                }
                 activeOwnerKeyRef.current = null;
                 unidadeAtivaRef.current = null;
                 setUnidades([]);
@@ -147,7 +163,7 @@ const FarmaciaProviderInner = ({ children }) => {
             const isSameOwner = activeOwnerKeyRef.current === currentOwnerKey;
             activeOwnerKeyRef.current = currentOwnerKey;
 
-            const selectPreservedOrDefaultUnit = (unidadesDisponiveis) => {
+            const selectPreservedOrDefaultUnit = (unidadesDisponiveis, defaultUnitId = null) => {
                 if (unidadesDisponiveis.length === 0) return null;
                 if (unidadesDisponiveis.length === 1) return unidadesDisponiveis[0];
 
@@ -165,6 +181,11 @@ const FarmaciaProviderInner = ({ children }) => {
                             if (savedMatch) return savedMatch;
                         }
                     } catch (_) {}
+                }
+
+                if (defaultUnitId) {
+                    const defaultMatch = unidadesDisponiveis.find(u => u.id === defaultUnitId);
+                    if (defaultMatch) return defaultMatch;
                 }
 
                 return unidadesDisponiveis[0];
@@ -223,12 +244,50 @@ const FarmaciaProviderInner = ({ children }) => {
                 }
 
                 const unitIds = [...new Set(scopedFarmacia.map(s => s.unit_id))];
+                const primaryScope =
+                    scopedFarmacia.find(s => s.is_primary_secretariat === true) || scopedFarmacia[0];
+                const defaultUnitId = isOperador ? (primaryScope?.unit_id || null) : null;
 
-                const { data: unitRows, error: unitError } = await supabase
-                    .from('units')
-                    .select('id, name')
-                    .in('id', unitIds)
-                    .order('name');
+                let unitRows = null;
+                let unitError = null;
+
+                if (isOperador) {
+                    let allowedSecIds = [...new Set(scopedFarmacia.map(s => s.secretariat_id).filter(Boolean))];
+                    if (allowedSecIds.length === 0 && effectiveTenantId) {
+                        const { data: secRows } = await supabase
+                            .from('secretariats')
+                            .select('id')
+                            .eq('tenant_id', effectiveTenantId);
+                        if (secRows && secRows.length > 0) {
+                            allowedSecIds = secRows.map(s => s.id);
+                        }
+                    }
+
+                    let unitsQuery = supabase
+                        .from('units')
+                        .select('id, name, secretariat_id')
+                        .order('name');
+
+                    if (allowedSecIds.length > 0) {
+                        unitsQuery = unitsQuery.in('secretariat_id', allowedSecIds);
+                    } else if (effectiveTenantId) {
+                        unitsQuery = unitsQuery.eq('tenant_id', effectiveTenantId);
+                    }
+
+                    const { data: opUnits, error: opUnitsError } = await unitsQuery;
+                    unitError = opUnitsError;
+                    unitRows = (opUnits || []).filter(u =>
+                        unitIds.includes(u.id) || ['UPA', 'UMSJ'].includes(String(u.name || '').trim().toUpperCase())
+                    );
+                } else {
+                    const res = await supabase
+                        .from('units')
+                        .select('id, name')
+                        .in('id', unitIds)
+                        .order('name');
+                    unitRows = res.data;
+                    unitError = res.error;
+                }
 
                 if (unitError) throw unitError;
                 if (cancelled) return;
@@ -247,7 +306,7 @@ const FarmaciaProviderInner = ({ children }) => {
                         try { sessionStorage.removeItem(storageKey); } catch (_) {}
                     }
                 } else {
-                    const chosenUnit = selectPreservedOrDefaultUnit(unidadesDisponiveis);
+                    const chosenUnit = selectPreservedOrDefaultUnit(unidadesDisponiveis, defaultUnitId);
                     setUnidadeAtivaState(chosenUnit);
                     if (storageKey && chosenUnit?.id) {
                         try { sessionStorage.setItem(storageKey, chosenUnit.id); } catch (_) {}
@@ -270,7 +329,7 @@ const FarmaciaProviderInner = ({ children }) => {
         return () => {
             cancelled = true;
         };
-    }, [authLoading, authUser, tenantLink, tenantId, effectiveTenantId, scopes, accessibleModules, isSuperAdmin]);
+    }, [authLoading, authUser, tenantLink, tenantId, effectiveTenantId, scopes, accessibleModules, isSuperAdmin, isOperador]);
 
     const registrarEntrada = (novaEntrada) => {
         const id = Date.now();
